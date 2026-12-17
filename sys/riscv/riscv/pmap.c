@@ -561,7 +561,7 @@ pmap_distribute_l1(struct pmap *pmap, vm_pindex_t l1index,
 static __read_frequently pt_entry_t memattr_bits[VM_MEMATTR_TOTAL];
 static __read_frequently pt_entry_t memattr_mask;
 
-static __inline pt_entry_t
+pt_entry_t
 pmap_memattr_bits(vm_memattr_t mode)
 {
 	KASSERT(pmap_is_valid_memattr(kernel_pmap, mode),

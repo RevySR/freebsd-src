@@ -170,6 +170,18 @@ efi_shutdown_final(void *dummy __unused, int howto)
 		(void)efi_reset_system(EFI_RESET_SHUTDOWN);
 }
 
+static void *
+efi_table_kva(vm_paddr_t pa, size_t len __unused)
+{
+
+#ifdef __riscv
+	/* The direct map can contain holes inside its physical bounds. */
+	if (!pmap_dmap_contains(pa, len))
+		return (NULL);
+#endif
+	return (efi_phys_to_kva(pa));
+}
+
 static int
 efi_init(void)
 {
@@ -190,15 +202,24 @@ efi_init(void)
 		return (0);
 	}
 
-	efi_systbl = efi_phys_to_kva(efi_systbl_phys);
+	efi_systbl = efi_table_kva(efi_systbl_phys, sizeof(*efi_systbl));
 	if (efi_systbl == NULL || efi_systbl->st_hdr.th_sig != EFI_SYSTBL_SIG) {
 		efi_systbl = NULL;
 		if (bootverbose)
 			printf("EFI systbl signature invalid\n");
 		return (0);
 	}
+#ifdef __riscv
+	/* Configuration tables need not be in the runtime identity map. */
+	efi_cfgtbl = NULL;
+	if (efi_systbl->st_cfgtbl != 0 &&
+	    efi_systbl->st_entries <= SIZE_MAX / sizeof(*efi_cfgtbl))
+		efi_cfgtbl = efi_table_kva(efi_systbl->st_cfgtbl,
+		    efi_systbl->st_entries * sizeof(*efi_cfgtbl));
+#else
 	efi_cfgtbl = (efi_systbl->st_cfgtbl == 0) ? NULL :
 	    (struct efi_cfgtbl *)efi_systbl->st_cfgtbl;
+#endif
 	if (efi_cfgtbl == NULL) {
 		if (bootverbose)
 			printf("EFI config table is not present\n");
@@ -232,9 +253,9 @@ efi_init(void)
 		return (ENXIO);
 	}
 
-	rtdm = efi_phys_to_kva((uintptr_t)efi_runtime);
+	rtdm = efi_table_kva((uintptr_t)efi_runtime, sizeof(*rtdm));
 
-#if defined(__aarch64__) || defined(__amd64__)
+#if defined(__aarch64__) || defined(__amd64__) || defined(__riscv)
 	/*
 	 * Some UEFI implementations have multiple implementations of the
 	 * RS->GetTime function. They switch from one we can only use early

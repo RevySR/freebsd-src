@@ -103,6 +103,7 @@
 #endif
 
 struct pcpu __pcpu[MAXCPU];
+vm_paddr_t efi_systbl_phys;
 
 static struct trapframe proc0_tf;
 static struct pcb pcb0;
@@ -587,11 +588,12 @@ initriscv(struct riscv_bootparams *rvbp)
 	}
 	lastaddr = parse_metadata();
 
+	efi_systbl_phys = MD_FETCH(preload_kmdp, MODINFOMD_FW_HANDLE,
+	    vm_paddr_t);
 	efihdr = (struct efi_map_header *)preload_search_info(preload_kmdp,
 	    MODINFO_METADATA | MODINFOMD_EFI_MAP);
 	if (efihdr != NULL) {
 		efi_map_add_entries(efihdr);
-		efi_map_exclude_entries(efihdr);
 
 		/*
 		 * OpenSBI uses the first PMP entry to prevent buggy supervisor
@@ -636,6 +638,12 @@ initriscv(struct riscv_bootparams *rvbp)
 	kernlen = (lastaddr - KERNBASE);
 	pmap_bootstrap(rvbp->kern_phys, kernlen);
 
+	/*
+	 * Include runtime firmware and configuration tables in the direct
+	 * map, then exclude them from the VM allocator.
+	 */
+	if (efihdr != NULL)
+		efi_map_exclude_entries(efihdr);
 	physmem_init_kernel_globals();
 
 	cninit();

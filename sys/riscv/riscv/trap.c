@@ -34,6 +34,7 @@
 
 #include <sys/cdefs.h>
 #include "opt_ddb.h"
+#include "opt_efirt.h"
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -58,6 +59,7 @@
 #include <vm/vm_param.h>
 #include <vm/vm_extern.h>
 
+#include <machine/efi.h>
 #include <machine/fpe.h>
 #include <machine/frame.h>
 #include <machine/pcb.h>
@@ -323,6 +325,11 @@ do_trap_supervisor(struct trapframe *frame)
 		intr_irq_handler(frame, INTR_ROOT_IRQ);
 		return;
 	}
+#ifdef EFIRT
+	if (__predict_false((curthread->td_pflags & TDP_EFIRT) != 0) &&
+	    riscv_efi_fault(frame))
+		return;
+#endif
 
 #ifdef KDTRACE_HOOKS
 	if (dtrace_trap_func != NULL && (*dtrace_trap_func)(frame, exception))
