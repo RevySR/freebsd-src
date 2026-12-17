@@ -54,6 +54,7 @@ struct eqos_dma_desc {
 } __packed;
 
 struct eqos_bufmap {
+	bus_addr_t		addr;
 	bus_dmamap_t		map;
 	struct mbuf		*mbuf;
 };
@@ -99,6 +100,7 @@ struct eqos_softc {
 
 	struct eqos_ring	tx;
 	struct eqos_ring	rx;
+	bus_dmamap_t		rx_spare;
 };
 
 DECLARE_CLASS(eqos_driver);

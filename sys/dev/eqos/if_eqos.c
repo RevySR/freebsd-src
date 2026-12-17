@@ -83,6 +83,8 @@
 #define	TX_NEXT(n)		(((n) + 1 ) % TX_DESC_COUNT)
 #define	TX_QUEUED(h, t)		((((h) - (t)) + TX_DESC_COUNT) % TX_DESC_COUNT)
 
+/* Leave room for ETHER_ALIGN and round down to a whole 128-bit beat. */
+#define	RX_BUF_SIZE		rounddown2(MCLBYTES - ETHER_ALIGN, 16)
 #define	RX_DESC_COUNT		EQOS_DMA_DESC_COUNT
 #define	RX_DESC_SIZE		(RX_DESC_COUNT * DESC_ALIGN)
 #define	RX_NEXT(n)		(((n) + 1) % RX_DESC_COUNT)
@@ -269,11 +271,13 @@ eqos_setup_txdesc(struct eqos_softc *sc, int index, int flags,
 }
 
 static int
-eqos_setup_txbuf(struct eqos_softc *sc, struct mbuf *m)
+eqos_setup_txbuf(struct eqos_softc *sc, struct mbuf **mp)
 {
 	bus_dma_segment_t segs[TX_MAX_SEGS];
+	struct mbuf *m = *mp;
+	bus_dmamap_t map;
 	int first = sc->tx.head;
-	int error, nsegs, idx;
+	int error, last, nsegs, idx;
 	uint32_t flags;
 
 	error = bus_dmamap_load_mbuf_sg(sc->tx.buf_tag,
@@ -281,16 +285,19 @@ eqos_setup_txbuf(struct eqos_softc *sc, struct mbuf *m)
 	if (error == EFBIG) {
 		struct mbuf *mb;
 
-		device_printf(sc->dev, "TX packet too big trying defrag\n");
+		/* A failed load can leave part of the packet mapped. */
 		bus_dmamap_unload(sc->tx.buf_tag, sc->tx.buf_map[first].map);
-		if (!(mb = m_defrag(m, M_NOWAIT)))
+		mb = m_defrag(m, M_NOWAIT);
+		if (mb == NULL)
 			return (ENOMEM);
-		m = mb;
+		*mp = m = mb;
 		error = bus_dmamap_load_mbuf_sg(sc->tx.buf_tag,
 		    sc->tx.buf_map[first].map, m, segs, &nsegs, 0);
 	}
-	if (error)
-		return (ENOMEM);
+	if (error != 0) {
+		bus_dmamap_unload(sc->tx.buf_tag, sc->tx.buf_map[first].map);
+		return (error);
+	}
 
 	if (TX_QUEUED(sc->tx.head, sc->tx.tail) + nsegs > TX_DESC_COUNT) {
 		bus_dmamap_unload(sc->tx.buf_tag, sc->tx.buf_map[first].map);
@@ -301,7 +308,14 @@ eqos_setup_txbuf(struct eqos_softc *sc, struct mbuf *m)
 	bus_dmamap_sync(sc->tx.buf_tag, sc->tx.buf_map[first].map,
 	    BUS_DMASYNC_PREWRITE);
 
-	sc->tx.buf_map[first].mbuf = m;
+	/* Retain the entire DMA mapping until the last segment completes. */
+	last = (first + nsegs - 1) % TX_DESC_COUNT;
+	if (first != last) {
+		map = sc->tx.buf_map[last].map;
+		sc->tx.buf_map[last].map = sc->tx.buf_map[first].map;
+		sc->tx.buf_map[first].map = map;
+	}
+	sc->tx.buf_map[last].mbuf = m;
 
 	for (flags = EQOS_TDES3_FD, idx = 0; idx < nsegs; idx++) {
 		if (idx == (nsegs - 1))
@@ -338,21 +352,33 @@ eqos_setup_rxdesc(struct eqos_softc *sc, int index, bus_addr_t paddr)
 static int
 eqos_setup_rxbuf(struct eqos_softc *sc, int index, struct mbuf *m)
 {
-	struct bus_dma_segment seg;
+	struct eqos_bufmap *slot = &sc->rx.buf_map[index];
+	bus_dma_segment_t seg;
+	bus_dmamap_t map;
 	int error, nsegs;
 
 	m_adj(m, ETHER_ALIGN);
+	KASSERT(m->m_len >= RX_BUF_SIZE, ("short EQOS receive buffer"));
+	m->m_pkthdr.len = m->m_len = RX_BUF_SIZE;
 
-	error = bus_dmamap_load_mbuf_sg(sc->rx.buf_tag,
-	    sc->rx.buf_map[index].map, m, &seg, &nsegs, 0);
-	if (error)
+	/* Keep the old buffer mapped until a replacement is ready. */
+	error = bus_dmamap_load_mbuf_sg(sc->rx.buf_tag, sc->rx_spare,
+	    m, &seg, &nsegs, BUS_DMA_NOWAIT);
+	if (error != 0) {
+		bus_dmamap_unload(sc->rx.buf_tag, sc->rx_spare);
 		return (error);
-
-	bus_dmamap_sync(sc->rx.buf_tag, sc->rx.buf_map[index].map,
-	    BUS_DMASYNC_PREREAD);
-
-	sc->rx.buf_map[index].mbuf = m;
-	eqos_setup_rxdesc(sc, index, seg.ds_addr);
+	}
+	KASSERT(nsegs == 1 && seg.ds_len >= RX_BUF_SIZE,
+	    ("invalid EQOS RX mapping"));
+	if (slot->mbuf != NULL)
+		bus_dmamap_unload(sc->rx.buf_tag, slot->map);
+	map = slot->map;
+	slot->map = sc->rx_spare;
+	sc->rx_spare = map;
+	slot->mbuf = m;
+	slot->addr = seg.ds_addr;
+	bus_dmamap_sync(sc->rx.buf_tag, slot->map, BUS_DMASYNC_PREREAD);
+	eqos_setup_rxdesc(sc, index, slot->addr);
 
 	return (0);
 }
@@ -524,7 +550,7 @@ eqos_init(void *if_softc)
 	if (sc->rxpbl > 0)
 		val |= (sc->rxpbl << GMAC_DMA_CHAN0_TXRX_PBL_SHIFT);
 	val &= ~GMAC_DMA_CHAN0_RX_CONTROL_RBSZ_MASK;
-	val |= (MCLBYTES << GMAC_DMA_CHAN0_RX_CONTROL_RBSZ_SHIFT);
+	val |= RX_BUF_SIZE << GMAC_DMA_CHAN0_RX_CONTROL_RBSZ_SHIFT;
 	val |= GMAC_DMA_CHAN0_RX_CONTROL_START;
 	WR4(sc, GMAC_DMA_CHAN0_RX_CONTROL, val);
 
@@ -608,7 +634,13 @@ eqos_start_locked(if_t ifp)
 		if (!(m = if_dequeue(ifp)))
 			break;
 
-		if (eqos_setup_txbuf(sc, m)) {
+		if (eqos_setup_txbuf(sc, &m)) {
+			/* An idle ring cannot generate a completion to wake us. */
+			if (sc->tx.head == sc->tx.tail) {
+				if_inc_counter(ifp, IFCOUNTER_OERRORS, 1);
+				m_freem(m);
+				continue;
+			}
 			if_sendq_prepend(ifp, m);
 			if_setdrvflagbits(ifp, IFF_DRV_OACTIVE, 0);
 			break;
@@ -693,59 +725,56 @@ static void
 eqos_rxintr(struct eqos_softc *sc)
 {
 	if_t ifp = sc->ifp;
-	struct mbuf *m;
+	struct eqos_bufmap *slot;
+	struct mbuf *m, *replacement;
 	uint32_t rdes3;
-	int error, length;
+	int head, length;
 
-	while (true) {
-		rdes3 = le32toh(sc->rx.desc_ring[sc->rx.head].des3);
-		if ((rdes3 & EQOS_RDES3_OWN))
+	EQOS_ASSERT_LOCKED(sc);
+	while ((if_getdrvflags(ifp) & IFF_DRV_RUNNING) != 0) {
+		head = sc->rx.head;
+		rdes3 = le32toh(sc->rx.desc_ring[head].des3);
+		if ((rdes3 & EQOS_RDES3_OWN) != 0)
 			break;
 
-		if (rdes3 & EQOS_RDES3_RE) {
-			printf("Receive error rdes3=%08x\n", rdes3);
-			if_inc_counter(ifp, IFCOUNTER_IERRORS, 1);
-		}
-		if (rdes3 & EQOS_RDES3_OE) {
-			if (rdes3 & EQOS_RDES3_LENGTH_MASK) {
-				printf("Receive overflow error rdes3=%08x\n", rdes3);
-			}
-			if_inc_counter(ifp, IFCOUNTER_IERRORS, 1);
-		}
-
-		bus_dmamap_sync(sc->rx.buf_tag,
-		    sc->rx.buf_map[sc->rx.head].map, BUS_DMASYNC_POSTREAD);
-		bus_dmamap_unload(sc->rx.buf_tag,
-		    sc->rx.buf_map[sc->rx.head].map);
-
+		slot = &sc->rx.buf_map[head];
+		m = slot->mbuf;
+		bus_dmamap_sync(sc->rx.buf_tag, slot->map, BUS_DMASYNC_POSTREAD);
 		length = rdes3 & EQOS_RDES3_LENGTH_MASK;
-		if (length) {
-			m = sc->rx.buf_map[sc->rx.head].mbuf;
-			m->m_pkthdr.rcvif = ifp;
-			m->m_pkthdr.len = length;
-			m->m_len = length;
-			m->m_nextpkt = NULL;
-
-			/* Remove trailing FCS */
-			m_adj(m, -ETHER_CRC_LEN);
-
-			EQOS_UNLOCK(sc);
-			if_input(ifp, m);
-			EQOS_LOCK(sc);
+		if ((rdes3 & (EQOS_RDES3_RE | EQOS_RDES3_OE)) != 0 ||
+		    length < ETHER_CRC_LEN || length > m->m_len) {
+			if_inc_counter(ifp, IFCOUNTER_IERRORS, 1);
+			m = NULL;
+		} else {
+			replacement = eqos_alloc_mbufcl(sc);
+			if (replacement == NULL ||
+			    eqos_setup_rxbuf(sc, head, replacement) != 0) {
+				if (replacement != NULL)
+					m_freem(replacement);
+				if_inc_counter(ifp, IFCOUNTER_IQDROPS, 1);
+				m = NULL;
+			}
 		}
 
-		if ((m = eqos_alloc_mbufcl(sc))) {
-			if ((error = eqos_setup_rxbuf(sc, sc->rx.head, m)))
-				printf("ERROR: Hole in RX ring!!\n");
-		} else
-			if_inc_counter(ifp, IFCOUNTER_IERRORS, 1);
-
-		if_inc_counter(ifp, IFCOUNTER_IPACKETS, 1);
-
+		/* On a drop, give the original mapping back to the device. */
+		if (m == NULL) {
+			bus_dmamap_sync(sc->rx.buf_tag, slot->map,
+			    BUS_DMASYNC_PREREAD);
+			eqos_setup_rxdesc(sc, head, slot->addr);
+		}
 		WR4(sc, GMAC_DMA_CHAN0_RX_END_ADDR,
-		    (uint32_t)sc->rx.desc_ring_paddr + DESC_OFFSET(sc->rx.head));
+		    (uint32_t)sc->rx.desc_ring_paddr + DESC_OFFSET(head));
+		sc->rx.head = RX_NEXT(head);
+		if (m == NULL)
+			continue;
 
-		sc->rx.head = RX_NEXT(sc->rx.head);
+		m->m_pkthdr.rcvif = ifp;
+		m->m_pkthdr.len = m->m_len = length - ETHER_CRC_LEN;
+		m->m_nextpkt = NULL;
+		if_inc_counter(ifp, IFCOUNTER_IPACKETS, 1);
+		EQOS_UNLOCK(sc);
+		if_input(ifp, m);
+		EQOS_LOCK(sc);
 	}
 }
 
@@ -758,6 +787,8 @@ eqos_txintr(struct eqos_softc *sc)
 
 	EQOS_ASSERT_LOCKED(sc);
 
+	bus_dmamap_sync(sc->tx.desc_tag, sc->tx.desc_map,
+	    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 	while (sc->tx.tail != sc->tx.head) {
 		tdes3 = le32toh(sc->tx.desc_ring[sc->tx.tail].des3);
 		if ((tdes3 & EQOS_TDES3_OWN))
@@ -1070,7 +1101,7 @@ eqos_setup_dma(struct eqos_softc *sc)
 	}
 
 	for (i = 0; i < TX_DESC_COUNT; i++) {
-		if ((error = bus_dmamap_create(sc->tx.buf_tag, BUS_DMA_COHERENT,
+		if ((error = bus_dmamap_create(sc->tx.buf_tag, 0,
 		    &sc->tx.buf_map[i].map))) {
 			device_printf(sc->dev, "cannot create TX buffer map\n");
 			return (error);
@@ -1131,8 +1162,11 @@ eqos_setup_dma(struct eqos_softc *sc)
 		return (error);
 	}
 
+	error = bus_dmamap_create(sc->rx.buf_tag, 0, &sc->rx_spare);
+	if (error != 0)
+		return (error);
 	for (i = 0; i < RX_DESC_COUNT; i++) {
-		if ((error = bus_dmamap_create(sc->rx.buf_tag, BUS_DMA_COHERENT,
+		if ((error = bus_dmamap_create(sc->rx.buf_tag, 0,
 		    &sc->rx.buf_map[i].map))) {
 			device_printf(sc->dev, "cannot create RX buffer map\n");
 			return (error);
@@ -1142,6 +1176,7 @@ eqos_setup_dma(struct eqos_softc *sc)
 			return (ENOMEM);
 		}
 		if ((error = eqos_setup_rxbuf(sc, i, m))) {
+			m_freem(m);
 			device_printf(sc->dev, "cannot create RX buffer\n");
 			return (error);
 		}
@@ -1152,6 +1187,8 @@ eqos_setup_dma(struct eqos_softc *sc)
 		    sc->tx.desc_ring_paddr, sc->rx.desc_ring_paddr);
 	return (0);
 }
+
+static int eqos_detach(device_t);
 
 static int
 eqos_attach(device_t dev)
@@ -1180,7 +1217,7 @@ eqos_attach(device_t dev)
 	}
 
 	if ((error = IF_EQOS_INIT(dev)))
-		return (error);
+		goto fail_res;
 
 	sc->dev = dev;
 	ver  = RD4(sc, GMAC_MAC_VERSION);
@@ -1191,7 +1228,8 @@ eqos_attach(device_t dev)
 	if (snpsver != 0x51 && snpsver != 0x52) {
 		device_printf(dev, "EQOS version 0x%02x not supported\n",
 		    snpsver);
-		return (ENXIO);
+		error = ENXIO;
+		goto fail_res;
 	}
 
 	for (n = 0; n < 4; n++)
@@ -1215,28 +1253,32 @@ eqos_attach(device_t dev)
 	/* Soft reset EMAC core */
 	if ((error = eqos_reset(sc))) {
 		device_printf(sc->dev, "reset timeout!\n");
-		return (error);
+		goto fail;
 	}
 
 	/* Configure AXI Bus mode parameters */
 	eqos_axi_configure(sc);
 
 	/* Setup DMA descriptors */
-	if (eqos_setup_dma(sc)) {
+	if ((error = eqos_setup_dma(sc)) != 0) {
 		device_printf(sc->dev, "failed to setup DMA descriptors\n");
-		return (EINVAL);
+		goto fail;
 	}
 
 	/* setup interrupt delivery */
-	if ((bus_setup_intr(dev, sc->res[EQOS_RES_IRQ0], EQOS_INTR_FLAGS,
-	    NULL, eqos_intr, sc, &sc->irq_handle))) {
+	error = bus_setup_intr(dev, sc->res[EQOS_RES_IRQ0], EQOS_INTR_FLAGS,
+	    NULL, eqos_intr, sc, &sc->irq_handle);
+	if (error != 0) {
 		device_printf(dev, "unable to setup 1st interrupt\n");
-		bus_release_resources(dev, eqos_spec, sc->res);
-		return (ENXIO);
+		goto fail;
 	}
 
 	/* Setup ethernet interface */
 	ifp = sc->ifp = if_alloc(IFT_ETHER);
+	if (ifp == NULL) {
+		error = ENOMEM;
+		goto fail;
+	}
 	if_setsoftc(ifp, sc);
 	if_initname(ifp, device_get_name(sc->dev), device_get_unit(sc->dev));
 	if_setflags(sc->ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST);
@@ -1253,13 +1295,18 @@ eqos_attach(device_t dev)
 	    eqos_media_status, BMSR_DEFCAPMASK, MII_PHY_ANY,
 	    MII_OFFSET_ANY, 0))) {
 		device_printf(sc->dev, "PHY attach failed\n");
-		return (ENXIO);
+		goto fail;
 	}
 
 	/* Attach ethernet interface */
 	ether_ifattach(ifp, eaddr);
-
 	return (0);
+fail:
+	eqos_detach(dev);
+	return (error);
+fail_res:
+	bus_release_resources(dev, eqos_spec, sc->res);
+	return (error);
 }
 
 static int
@@ -1269,18 +1316,17 @@ eqos_detach(device_t dev)
 	int i;
 
 	if (device_is_attached(dev)) {
-		EQOS_LOCK(sc);
 		eqos_stop(sc);
-		EQOS_UNLOCK(sc);
+		callout_drain(&sc->callout);
 		if_setflagbits(sc->ifp, 0, IFF_UP);
-		ether_ifdetach(sc->ifp);
 	}
-
-	bus_generic_detach(dev);
-
-	if (sc->irq_handle)
+	if (sc->irq_handle != NULL)
 		bus_teardown_intr(dev, sc->res[EQOS_RES_IRQ0],
 		    sc->irq_handle);
+	if (device_is_attached(dev))
+		ether_ifdetach(sc->ifp);
+
+	bus_generic_detach(dev);
 
 	if (sc->ifp)
 		if_free(sc->ifp);
@@ -1288,7 +1334,7 @@ eqos_detach(device_t dev)
 	bus_release_resources(dev, eqos_spec, sc->res);
 
 	if (sc->tx.desc_tag) {
-		if (sc->tx.desc_map) {
+		if (sc->tx.desc_ring != NULL) {
 			bus_dmamap_unload(sc->tx.desc_tag, sc->tx.desc_map);
 			bus_dmamem_free(sc->tx.desc_tag, sc->tx.desc_ring,
 			    sc->tx.desc_map);
@@ -1297,15 +1343,22 @@ eqos_detach(device_t dev)
 	}
 	if (sc->tx.buf_tag) {
 		for (i = 0; i < TX_DESC_COUNT; i++) {
-			m_free(sc->tx.buf_map[i].mbuf);
-			bus_dmamap_destroy(sc->tx.buf_tag,
-			    sc->tx.buf_map[i].map);
+			if (sc->tx.buf_map[i].mbuf != NULL) {
+				bus_dmamap_sync(sc->tx.buf_tag,
+				    sc->tx.buf_map[i].map, BUS_DMASYNC_POSTWRITE);
+				bus_dmamap_unload(sc->tx.buf_tag,
+				    sc->tx.buf_map[i].map);
+				m_freem(sc->tx.buf_map[i].mbuf);
+			}
+			if (sc->tx.buf_map[i].map != NULL)
+				bus_dmamap_destroy(sc->tx.buf_tag,
+				    sc->tx.buf_map[i].map);
 		}
 		bus_dma_tag_destroy(sc->tx.buf_tag);
 	}
 
 	if (sc->rx.desc_tag) {
-		if (sc->rx.desc_map) {
+		if (sc->rx.desc_ring != NULL) {
 			bus_dmamap_unload(sc->rx.desc_tag, sc->rx.desc_map);
 			bus_dmamem_free(sc->rx.desc_tag, sc->rx.desc_ring,
 			    sc->rx.desc_map);
@@ -1314,10 +1367,19 @@ eqos_detach(device_t dev)
 	}
 	if (sc->rx.buf_tag) {
 		for (i = 0; i < RX_DESC_COUNT; i++) {
-			m_free(sc->rx.buf_map[i].mbuf);
-			bus_dmamap_destroy(sc->rx.buf_tag,
-			    sc->rx.buf_map[i].map);
+			if (sc->rx.buf_map[i].mbuf != NULL) {
+				bus_dmamap_sync(sc->rx.buf_tag,
+				    sc->rx.buf_map[i].map, BUS_DMASYNC_POSTREAD);
+				bus_dmamap_unload(sc->rx.buf_tag,
+				    sc->rx.buf_map[i].map);
+				m_freem(sc->rx.buf_map[i].mbuf);
+			}
+			if (sc->rx.buf_map[i].map != NULL)
+				bus_dmamap_destroy(sc->rx.buf_tag,
+				    sc->rx.buf_map[i].map);
 		}
+		if (sc->rx_spare != NULL)
+			bus_dmamap_destroy(sc->rx.buf_tag, sc->rx_spare);
 		bus_dma_tag_destroy(sc->rx.buf_tag);
 	}
 
