@@ -91,9 +91,18 @@ bool has_zicbom;
 bool has_zicboz;
 bool has_zicbop;
 static bool has_zfh;
+static bool xtheadvector_present;
+static u_int thead_vlenb;
+bool thead_disable_vector;
 
 SYSCTL_BOOL(_machdep, OID_AUTO, zfh, CTLFLAG_RD, &has_zfh, 0,
     "All harts advertise the Zfh extension");
+SYSCTL_BOOL(_machdep, OID_AUTO, xtheadvector_present, CTLFLAG_RD,
+    &xtheadvector_present, 0, "All harts advertise XTheadVector");
+SYSCTL_UINT(_machdep, OID_AUTO, thead_vlenb, CTLFLAG_RD, &thead_vlenb, 0,
+    "Common XTheadVector register size in bytes, or zero if unknown");
+SYSCTL_BOOL(_machdep, OID_AUTO, thead_ghostwrite_mitigation, CTLFLAG_RD,
+    &thead_disable_vector, 0, "Keep the C9xx vector unit disabled");
 
 static char isa_extensions[PAGE_SIZE];
 
@@ -113,6 +122,8 @@ struct cpu_desc {
 #define	 Z_ZICBOZ	(1 << 1)
 #define	 Z_ZICBOP	(1 << 2)
 #define	 Z_ZFH		(1 << 3)
+	bool		xtheadvector;
+	u_int		vlenb;
 	int		cbom_block_size;
 	int		cboz_block_size;
 };
@@ -233,6 +244,10 @@ parse_multi_ext(struct cpu_desc *desc, const char *isa, int idx, int len)
 			desc->smode_extensions |= SV_SVINVAL;
 		else if (isa_ext_match(ext, left, "sscofpmf"))
 			desc->smode_extensions |= SV_SSCOFPMF;
+		break;
+	case 'x':
+		if (isa_ext_match(ext, left, "xtheadvector"))
+			desc->xtheadvector = true;
 		break;
 	case 'z':
 		if (isa_ext_match(ext, left, "zfh"))
@@ -474,6 +489,10 @@ identify_cpu_features_fdt(u_int cpu, struct cpu_desc *desc)
 
 		/* Cache-block operations (CBO). */
 		parse_cbo_fdt(desc, node);
+		if (desc->xtheadvector &&
+		    OF_getencprop(node, "thead,vlenb", &desc->vlenb,
+		    sizeof(desc->vlenb)) != sizeof(desc->vlenb))
+			desc->vlenb = 0;
 
 		/* We are done. */
 		break;
@@ -560,6 +579,13 @@ update_global_capabilities(u_int cpu, struct cpu_desc *desc)
 	UPDATE_CAP(has_svpbmt, (desc->smode_extensions & SV_SVPBMT) != 0);
 	UPDATE_CAP(has_svinval, (desc->smode_extensions & SV_SVINVAL) != 0);
 
+	/* XTheadVector does not implement the standard V ABI. */
+	UPDATE_CAP(xtheadvector_present, desc->xtheadvector);
+	if (cpu == 0)
+		thead_vlenb = desc->vlenb;
+	else if (thead_vlenb != desc->vlenb)
+		thead_vlenb = 0;
+
 	/* Z extension support. */
 	UPDATE_CAP(has_zfh, (desc->z_extensions & Z_ZFH) != 0);
 	UPDATE_CAP(has_zicbom, (desc->z_extensions & Z_ZICBOM) != 0);
@@ -640,6 +666,14 @@ handle_thead_quirks(u_int cpu, struct cpu_desc *desc)
 	if (marchid != 0 || mimpid != 0)
 		return;
 
+	/*
+	 * These IDs cannot distinguish C9xx implementations affected by
+	 * GhostWrite. Keep the vendor VS bits clear on every hart.
+	 */
+	if (desc->xtheadvector) {
+		thead_disable_vector = true;
+		csr_clear(sstatus, THEAD_SSTATUS_VS);
+	}
 	has_errata_thead_pbmt = true;
 	thead_setup_cache();
 }

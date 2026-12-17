@@ -31,6 +31,9 @@
 #define	_RISCV_THEAD_H_
 
 #define	THEAD_PMU_IRQ	17
+#define	THEAD_SSTATUS_VS	(3UL << 23)
+
+extern bool thead_disable_vector;
 
 extern bool has_errata_thead_pbmt;
 

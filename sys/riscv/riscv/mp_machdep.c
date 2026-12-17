@@ -64,6 +64,7 @@
 #include <machine/machdep.h>
 #include <machine/smp.h>
 #include <machine/sbi.h>
+#include <machine/thead.h>
 
 #ifdef FDT
 #include <dev/ofw/openfirm.h>
@@ -194,6 +195,8 @@ init_secondary(uint64_t hart)
 	 * on implementations that cache invalid entries.
 	 */
 	sfence_vma();
+	if (thead_disable_vector)
+		csr_clear(sstatus, THEAD_SSTATUS_VS);
 	/* Initialize curthread */
 	KASSERT(PCPU_GET(idlethread) != NULL, ("no idle thread"));
 	pcpup->pc_curthread = pcpup->pc_idlethread;
