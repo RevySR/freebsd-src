@@ -1143,16 +1143,23 @@ eqos_axi_configure(struct eqos_softc *sc)
 
 	/* Max Write Outstanding Req Limit */
 	val &= ~GMAC_DMA_SYSBUS_MODE_WR_OSR_LMT_MASK;
-	val |= 0x03 << GMAC_DMA_SYSBUS_MODE_WR_OSR_LMT_SHIFT;
+	val |= (sc->axi_wr_limit << GMAC_DMA_SYSBUS_MODE_WR_OSR_LMT_SHIFT) &
+	    GMAC_DMA_SYSBUS_MODE_WR_OSR_LMT_MASK;
 
 	/* Max Read Outstanding Req Limit */
 	val &= ~GMAC_DMA_SYSBUS_MODE_RD_OSR_LMT_MASK;
-	val |= 0x07 << GMAC_DMA_SYSBUS_MODE_RD_OSR_LMT_SHIFT;
+	val |= (sc->axi_rd_limit << GMAC_DMA_SYSBUS_MODE_RD_OSR_LMT_SHIFT) &
+	    GMAC_DMA_SYSBUS_MODE_RD_OSR_LMT_MASK;
 
-	/* Allowed Burst Length's */
-	val |= GMAC_DMA_SYSBUS_MODE_BLEN16;
-	val |= GMAC_DMA_SYSBUS_MODE_BLEN8;
-	val |= GMAC_DMA_SYSBUS_MODE_BLEN4;
+	if (sc->aal)
+		val |= GMAC_DMA_SYSBUS_MODE_AAL;
+	if (sc->bursts != 0) {
+		val &= ~GMAC_DMA_SYSBUS_MODE_BLEN_MASK;
+		val |= sc->bursts;
+	} else {
+		val |= GMAC_DMA_SYSBUS_MODE_BLEN16 |
+		    GMAC_DMA_SYSBUS_MODE_BLEN8 | GMAC_DMA_SYSBUS_MODE_BLEN4;
+	}
 
 	/* Fixed Burst Length */
 	val |= GMAC_DMA_SYSBUS_MODE_MB;
@@ -1329,6 +1336,8 @@ eqos_attach(device_t dev)
 
 	/* default values */
 	sc->nqueues = 1;
+	sc->axi_wr_limit = 3;
+	sc->axi_rd_limit = 7;
 	sc->thresh_dma_mode = false;
 	sc->pblx8 = true;
 	sc->txpbl = 0;

@@ -91,6 +91,8 @@ struct eqos_softc {
 	struct syscon		*grf;
 	int			grf_offset;
 #endif
+	uint32_t		axi_wr_limit;
+	uint32_t		axi_rd_limit;
 	uint32_t		csr_clock;
 	uint32_t		csr_clock_range;
 	uint32_t		hw_feature[4];
@@ -112,6 +114,8 @@ struct eqos_softc {
 	u_int			nqueues;
 	uint32_t		txfifo;
 	uint32_t		rxfifo;
+	uint32_t		bursts;
+	bool			aal;
 	bool			reset_pending;
 };
 
