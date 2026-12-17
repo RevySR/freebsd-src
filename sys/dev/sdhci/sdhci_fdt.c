@@ -331,8 +331,10 @@ sdhci_fdt_intr(void *arg)
 	struct sdhci_fdt_softc *sc = (struct sdhci_fdt_softc *)arg;
 	int i;
 
-	for (i = 0; i < sc->num_slots; i++)
-		sdhci_generic_intr(&sc->slots[i]);
+	for (i = 0; i < sc->num_slots; i++) {
+		if (sc->mem_res[i] != NULL)
+			sdhci_generic_intr(&sc->slots[i]);
+	}
 }
 
 static int
@@ -379,6 +381,26 @@ sdhci_fdt_probe(device_t dev)
 	return (0);
 }
 
+static void
+sdhci_fdt_release(struct sdhci_fdt_softc *sc)
+{
+	struct resource *res;
+	int i;
+
+	if (sc->intrhand != NULL)
+		bus_teardown_intr(sc->dev, sc->irq_res, sc->intrhand);
+	for (i = 0; i < sc->num_slots; i++) {
+		res = sc->mem_res[i];
+		if (res == NULL)
+			continue;
+		sdhci_cleanup_slot(&sc->slots[i]);
+		bus_release_resource(sc->dev, SYS_RES_MEMORY, rman_get_rid(res),
+		    res);
+	}
+	bus_release_resource(sc->dev, SYS_RES_IRQ, rman_get_rid(sc->irq_res),
+	    sc->irq_res);
+}
+
 int
 sdhci_fdt_attach(device_t dev)
 {
@@ -397,8 +419,11 @@ sdhci_fdt_attach(device_t dev)
 	/* Allow dts to patch quirks, slots, and max-frequency. */
 	if ((OF_getencprop(node, "quirks", &cid, sizeof(cid))) > 0)
 		sc->quirks = cid;
-	if ((OF_getencprop(node, "num-slots", &cid, sizeof(cid))) > 0)
+	if (OF_getencprop(node, "num-slots", &cid, sizeof(cid)) == sizeof(cid)) {
+		if (cid == 0 || cid > nitems(sc->slots))
+			return (EINVAL);
 		sc->num_slots = cid;
+	}
 	if ((OF_getencprop(node, "max-frequency", &cid, sizeof(cid))) > 0)
 		sc->max_clk = cid;
 	if (OF_hasprop(node, "no-1-8-v"))
@@ -418,13 +443,13 @@ sdhci_fdt_attach(device_t dev)
 	}
 
 	/* Scan all slots. */
-	slots = sc->num_slots;	/* number of slots determined in probe(). */
-	sc->num_slots = 0;
-	for (i = 0; i < slots; i++) {
-		slot = &sc->slots[sc->num_slots];
+	slots = 0;
+	for (i = 0; i < sc->num_slots; i++) {
+		/* An earlier failed initialization may have changed its slot. */
+		slot = &sc->slots[i];
 
-		/* Allocate memory. */
-		rid = 0;
+		/* Keep the resource ID and the hardware slot number in sync. */
+		rid = i;
 		sc->mem_res[i] = bus_alloc_resource_any(dev, SYS_RES_MEMORY,
 							&rid, RF_ACTIVE);
 		if (sc->mem_res[i] == NULL) {
@@ -438,23 +463,34 @@ sdhci_fdt_attach(device_t dev)
 		slot->max_clk = sc->max_clk;
 		slot->sdma_boundary = sc->sdma_boundary;
 
-		if (sdhci_init_slot(dev, slot, i) != 0)
+		if (sdhci_init_slot(dev, slot, i) != 0) {
+			bus_release_resource(dev, SYS_RES_MEMORY, rid,
+			    sc->mem_res[i]);
+			sc->mem_res[i] = NULL;
 			continue;
-		sc->num_slots++;
+		}
+		slots++;
 	}
-	device_printf(dev, "%d slot(s) allocated\n", sc->num_slots);
+	if (slots == 0) {
+		sdhci_fdt_release(sc);
+		return (ENXIO);
+	}
+	device_printf(dev, "%d slot(s) allocated\n", slots);
 
 	/* Activate the interrupt */
 	err = bus_setup_intr(dev, sc->irq_res, INTR_TYPE_MISC | INTR_MPSAFE,
 	    NULL, sdhci_fdt_intr, sc, &sc->intrhand);
 	if (err) {
 		device_printf(dev, "Cannot setup IRQ\n");
+		sdhci_fdt_release(sc);
 		return (err);
 	}
 
 	/* Process cards detection. */
-	for (i = 0; i < sc->num_slots; i++)
-		sdhci_start_slot(&sc->slots[i]);
+	for (i = 0; i < sc->num_slots; i++) {
+		if (sc->mem_res[i] != NULL)
+			sdhci_start_slot(&sc->slots[i]);
+	}
 
 	return (0);
 }
@@ -463,19 +499,12 @@ int
 sdhci_fdt_detach(device_t dev)
 {
 	struct sdhci_fdt_softc *sc = device_get_softc(dev);
-	int i;
+	int error;
 
-	bus_detach_children(dev);
-	bus_teardown_intr(dev, sc->irq_res, sc->intrhand);
-	bus_release_resource(dev, SYS_RES_IRQ, rman_get_rid(sc->irq_res),
-	    sc->irq_res);
-
-	for (i = 0; i < sc->num_slots; i++) {
-		sdhci_cleanup_slot(&sc->slots[i]);
-		bus_release_resource(dev, SYS_RES_MEMORY,
-		    rman_get_rid(sc->mem_res[i]), sc->mem_res[i]);
-	}
-
+	error = bus_detach_children(dev);
+	if (error != 0)
+		return (error);
+	sdhci_fdt_release(sc);
 	return (0);
 }
 
