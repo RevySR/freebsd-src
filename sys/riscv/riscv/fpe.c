@@ -34,7 +34,9 @@
 
 #include <vm/uma.h>
 
-#include <machine/fpe.h>
+#include <sys/pcpu.h>
+#include <sys/proc.h>
+#include <machine/fpu.h>
 #include <machine/reg.h>
 
 static uma_zone_t fpu_save_area_zone;
@@ -188,3 +190,47 @@ fpe_init(const void *dummy __unused)
 }
 
 SYSINIT(fpe, SI_SUB_CPU, SI_ORDER_ANY, fpe_init, NULL);
+
+/*
+ * A non-sleeping kernel FP section must preserve live userspace registers
+ * even when their saved copy in the PCB is stale. Keep the scratch image
+ * per CPU and prevent migration until both the registers and FS are back.
+ */
+struct riscv_kern_fp {
+	struct fpreg saved;
+	uint64_t fs;
+	bool active;
+};
+DPCPU_DEFINE_STATIC(struct riscv_kern_fp, kern_fp);
+
+void
+fpu_kern_enter(struct thread *td, struct fpu_kern_ctx *ctx, u_int flags)
+{
+	struct riscv_kern_fp *fp;
+
+	MPASS(td == curthread);
+	MPASS(ctx == NULL && flags == FPU_KERN_NOCTX);
+	critical_enter();
+	fp = DPCPU_PTR(kern_fp);
+	MPASS(!fp->active);
+	fp->active = true;
+	fp->fs = csr_read(sstatus) & SSTATUS_FS_MASK;
+	fpe_enable();
+	fpe_store(&fp->saved);
+	fpe_restore(fpu_initialstate);
+}
+
+void
+fpu_kern_leave(struct thread *td, struct fpu_kern_ctx *ctx)
+{
+	struct riscv_kern_fp *fp;
+
+	MPASS(td == curthread && ctx == NULL);
+	fp = DPCPU_PTR(kern_fp);
+	MPASS(fp->active);
+	fpe_restore(&fp->saved);
+	fpe_disable();
+	csr_set(sstatus, fp->fs);
+	fp->active = false;
+	critical_exit();
+}
