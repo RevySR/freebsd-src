@@ -57,6 +57,10 @@
 #include <net/if_media.h>
 #include <net/if_types.h>
 #include <net/bpf.h>
+#include <netinet/in.h>
+#include <netinet/ip.h>
+#include <netinet/ip6.h>
+#include <netinet/tcp.h>
 
 #include <dev/mii/mii.h>
 #include <dev/mii/miivar.h>
@@ -81,6 +85,8 @@
 #define	TX_DESC_COUNT		EQOS_DMA_DESC_COUNT
 #define	TX_DESC_SIZE		(TX_DESC_COUNT * DESC_ALIGN)
 #define	TX_MAX_SEGS		(TX_DESC_COUNT / 2)
+/* A TSO packet needs an MSS context and may split the first segment. */
+#define	TX_TSO_EXTRA		2
 #define	TX_NEXT(n)		(((n) + 1 ) % TX_DESC_COUNT)
 #define	TX_QUEUED(h, t)		((((h) - (t)) + TX_DESC_COUNT) % TX_DESC_COUNT)
 
@@ -257,23 +263,72 @@ eqos_media_change(if_t ifp)
 }
 
 static void
-eqos_setup_txdesc(struct eqos_queue *q, int index, int flags,
+eqos_setup_txdesc(struct eqos_queue *q, int index, uint32_t flags,
     bus_addr_t paddr, u_int len, u_int total_len)
 {
-	uint32_t tdes2, tdes3;
+	uint32_t tdes2;
 
-	if (!paddr || !len) {
-		tdes2 = 0;
-		tdes3 = flags;
-	} else {
-		tdes2 = (flags & EQOS_TDES3_LD) ? EQOS_TDES2_IOC : 0;
-		tdes3 = flags;
-	}
-	bus_dmamap_sync(q->tx.desc_tag, q->tx.desc_map, BUS_DMASYNC_PREWRITE);
+	tdes2 = (flags & EQOS_TDES3_LD) ? EQOS_TDES2_IOC : 0;
 	q->tx.desc_ring[index].des0 = htole32((uint32_t)paddr);
 	q->tx.desc_ring[index].des1 = htole32((uint32_t)(paddr >> 32));
 	q->tx.desc_ring[index].des2 = htole32(tdes2 | len);
-	q->tx.desc_ring[index].des3 = htole32(tdes3 | total_len);
+	q->tx.desc_ring[index].des3 = htole32(flags | total_len);
+}
+
+/*
+ * DMA expects the complete link, network and TCP headers in buffer one.
+ * m_copydata() also handles packets whose headers cross mbuf boundaries.
+ */
+static int
+eqos_tso_header(struct mbuf *m, u_int *hlen, u_int *thlen)
+{
+	uint8_t hdr[256];
+	u_int len, off, type, proto, size;
+
+	if (m->m_pkthdr.len < ETHER_HDR_LEN || m->m_pkthdr.tso_segsz < 64 ||
+	    m->m_pkthdr.tso_segsz > 0x3fff)
+		return (EINVAL);
+	len = MIN(sizeof(hdr), m->m_pkthdr.len);
+	m_copydata(m, 0, len, hdr);
+	off = ETHER_HDR_LEN;
+	type = be16dec(hdr + off - 2);
+	while (type == ETHERTYPE_VLAN || type == ETHERTYPE_QINQ) {
+		off += ETHER_VLAN_ENCAP_LEN;
+		if (off > len)
+			return (EINVAL);
+		type = be16dec(hdr + off - 2);
+	}
+	if (type == ETHERTYPE_IP) {
+		if (off + sizeof(struct ip) > len || (hdr[off] >> 4) != 4)
+			return (EINVAL);
+		size = (hdr[off] & 15) * 4;
+		if (size < sizeof(struct ip))
+			return (EINVAL);
+		proto = hdr[off + offsetof(struct ip, ip_p)];
+		off += size;
+	} else if (type == ETHERTYPE_IPV6) {
+		if (off + sizeof(struct ip6_hdr) > len || (hdr[off] >> 4) != 6)
+			return (EINVAL);
+		proto = hdr[off + offsetof(struct ip6_hdr, ip6_nxt)];
+		off += sizeof(struct ip6_hdr);
+		while (proto == IPPROTO_HOPOPTS || proto == IPPROTO_ROUTING ||
+		    proto == IPPROTO_DSTOPTS) {
+			if (off + 2 > len)
+				return (EINVAL);
+			proto = hdr[off];
+			off += (hdr[off + 1] + 1) * 8;
+		}
+	} else
+		return (EINVAL);
+	if (proto != IPPROTO_TCP || off + sizeof(struct tcphdr) > len)
+		return (EINVAL);
+	*thlen = (hdr[off + 12] >> 4) * 4;
+	*hlen = off + *thlen;
+	if (*thlen < sizeof(struct tcphdr) || *hlen > len ||
+	    *hlen + m->m_pkthdr.tso_segsz >= 0x3fff ||
+	    *hlen >= m->m_pkthdr.len || m->m_pkthdr.len - *hlen > 0x3ffff)
+		return (EINVAL);
+	return (0);
 }
 
 static int
@@ -284,12 +339,19 @@ eqos_setup_txbuf(struct eqos_queue *q, struct mbuf **mp)
 	struct mbuf *m = *mp;
 	bus_dmamap_t map;
 	int first = q->tx.head;
-	int error, last, nsegs, idx;
-	uint32_t flags;
+	int error, last, nsegs, idx, needed;
+	u_int hlen = 0, thlen = 0;
+	uint32_t flags, len;
+
+	if (m->m_pkthdr.csum_flags & CSUM_TSO) {
+		if (!sc->tso || eqos_tso_header(m, &hlen, &thlen) != 0)
+			return (EINVAL);
+	}
 
 	error = bus_dmamap_load_mbuf_sg(q->tx.buf_tag,
 	    q->tx.buf_map[first].map, m, segs, &nsegs, 0);
-	if (error == EFBIG) {
+	if (error == EFBIG ||
+	    (error == 0 && nsegs > 0 && hlen > segs[0].ds_len)) {
 		struct mbuf *mb;
 
 		/* A failed load can leave part of the packet mapped. */
@@ -306,17 +368,23 @@ eqos_setup_txbuf(struct eqos_queue *q, struct mbuf **mp)
 		return (error);
 	}
 
-	if (TX_QUEUED(q->tx.head, q->tx.tail) + nsegs > TX_DESC_COUNT) {
+	if (nsegs == 0 || segs[0].ds_len < hlen) {
 		bus_dmamap_unload(q->tx.buf_tag, q->tx.buf_map[first].map);
-		device_printf(sc->dev, "TX packet no more queue space\n");
-		return (ENOMEM);
+		return (EINVAL);
+	}
+	needed = nsegs;
+	if (hlen != 0)
+		needed += 1 + (segs[0].ds_len > hlen);
+	if (TX_QUEUED(q->tx.head, q->tx.tail) + needed >= TX_DESC_COUNT) {
+		bus_dmamap_unload(q->tx.buf_tag, q->tx.buf_map[first].map);
+		return (ENOBUFS);
 	}
 
 	bus_dmamap_sync(q->tx.buf_tag, q->tx.buf_map[first].map,
 	    BUS_DMASYNC_PREWRITE);
 
 	/* Retain the entire DMA mapping until the last segment completes. */
-	last = (first + nsegs - 1) % TX_DESC_COUNT;
+	last = (first + needed - 1) % TX_DESC_COUNT;
 	if (first != last) {
 		map = q->tx.buf_map[last].map;
 		q->tx.buf_map[last].map = q->tx.buf_map[first].map;
@@ -324,13 +392,39 @@ eqos_setup_txbuf(struct eqos_queue *q, struct mbuf **mp)
 	}
 	q->tx.buf_map[last].mbuf = m;
 
-	for (flags = EQOS_TDES3_FD, idx = 0; idx < nsegs; idx++) {
-		if (idx == (nsegs - 1))
+	flags = EQOS_TDES3_FD;
+	len = m->m_pkthdr.len;
+	idx = 0;
+	if (hlen != 0) {
+		struct eqos_dma_desc *ctx = &q->tx.desc_ring[first];
+
+		ctx->des0 = ctx->des1 = 0;
+		ctx->des2 = htole32(m->m_pkthdr.tso_segsz);
+		ctx->des3 = htole32(EQOS_TDES3_CONTEXT | EQOS_TDES3_MSS_VALID);
+		q->tx.head = TX_NEXT(first);
+		flags |= EQOS_TDES3_OWN | EQOS_TDES3_TSE |
+		    ((thlen / 4) << EQOS_TDES3_THL_SHIFT);
+		eqos_setup_txdesc(q, q->tx.head, flags, segs[0].ds_addr,
+		    hlen, len - hlen);
+		q->tx.head = TX_NEXT(q->tx.head);
+		segs[0].ds_addr += hlen;
+		segs[0].ds_len -= hlen;
+		if (segs[0].ds_len == 0)
+			idx++;
+		flags = EQOS_TDES3_OWN;
+		len = 0;
+	} else if (sc->tso) {
+		if (m->m_pkthdr.csum_flags & (CSUM_TCP | CSUM_TCP_IPV6))
+			flags |= EQOS_TDES3_CIC_FULL;
+		else if (m->m_pkthdr.csum_flags & CSUM_IP)
+			flags |= EQOS_TDES3_CIC_IP;
+	}
+	for (; idx < nsegs; idx++) {
+		if (idx == nsegs - 1)
 			flags |= EQOS_TDES3_LD;
 		eqos_setup_txdesc(q, q->tx.head, flags, segs[idx].ds_addr,
-		    segs[idx].ds_len, m->m_pkthdr.len);
-		flags &= ~EQOS_TDES3_FD;
-		flags |= EQOS_TDES3_OWN;
+		    segs[idx].ds_len, len);
+		flags = EQOS_TDES3_OWN;
 		q->tx.head = TX_NEXT(q->tx.head);
 	}
 
@@ -598,6 +692,8 @@ eqos_init_queue(struct eqos_queue *q)
 	if (sc->txpbl > 0)
 		val |= (sc->txpbl << GMAC_DMA_CHAN0_TXRX_PBL_SHIFT);
 	val |= GMAC_DMA_CHAN0_TX_CONTROL_OSP;
+	if (sc->tso)
+		val |= GMAC_DMA_TX_CONTROL_TSE;
 	WR4(sc, DMA_REG(q, GMAC_DMA_CHAN0_TX_CONTROL), val);
 	val = RD4(sc, DMA_REG(q, GMAC_DMA_CHAN0_RX_CONTROL));
 	if (sc->rxpbl > 0)
@@ -731,6 +827,7 @@ eqos_start_locked(if_t ifp)
 	struct mbuf *m;
 	struct eqos_queue *q;
 	u_int i, pending = 0;
+	int error;
 
 	if (!sc->link_up)
 		return;
@@ -744,15 +841,16 @@ eqos_start_locked(if_t ifp)
 		    m->m_pkthdr.flowid % sc->nqueues;
 		q = &sc->queues[i];
 		if (TX_QUEUED(q->tx.head, q->tx.tail) >=
-		    TX_DESC_COUNT - TX_MAX_SEGS) {
+		    TX_DESC_COUNT - TX_MAX_SEGS - (sc->tso ? TX_TSO_EXTRA : 0)) {
 			if_sendq_prepend(ifp, m);
 			if_setdrvflagbits(ifp, IFF_DRV_OACTIVE, 0);
 			break;
 		}
 
-		if (eqos_setup_txbuf(q, &m)) {
+		error = eqos_setup_txbuf(q, &m);
+		if (error != 0) {
 			/* An idle ring cannot generate a completion to wake us. */
-			if (q->tx.head == q->tx.tail) {
+			if (error == EINVAL || q->tx.head == q->tx.tail) {
 				if_inc_counter(ifp, IFCOUNTER_OERRORS, 1);
 				m_freem(m);
 				continue;
@@ -848,7 +946,7 @@ eqos_stop(struct eqos_softc *sc)
 	val &= ~GMAC_MAC_CONFIGURATION_TE;
 	WR4(sc, GMAC_MAC_CONFIGURATION, val);
 
-	if (sc->nqueues > 1) {
+	if (sc->nqueues > 1 || sc->tso) {
 		sc->reset_pending = true;
 		error = eqos_reset_queues(sc);
 	}
@@ -1057,6 +1155,22 @@ eqos_intr(void *arg)
 		device_printf(sc->dev, "RX/TX status interrupt\n");
 }
 
+static void
+eqos_hwassist(if_t ifp)
+{
+	uint32_t assist = 0;
+
+	if (if_getcapenable(ifp) & IFCAP_TXCSUM)
+		assist |= CSUM_IP | CSUM_TCP;
+	if (if_getcapenable(ifp) & IFCAP_TXCSUM_IPV6)
+		assist |= CSUM_TCP_IPV6;
+	if (if_getcapenable(ifp) & IFCAP_TSO4)
+		assist |= CSUM_IP_TSO;
+	if (if_getcapenable(ifp) & IFCAP_TSO6)
+		assist |= CSUM_IP6_TSO;
+	if_sethwassist(ifp, assist);
+}
+
 static int
 eqos_ioctl(if_t ifp, u_long cmd, caddr_t data)
 {
@@ -1101,19 +1215,13 @@ eqos_ioctl(if_t ifp, u_long cmd, caddr_t data)
 		break;
 
 	case SIOCSIFCAP:
-		mask = ifr->ifr_reqcap ^ if_getcapenable(ifp);
-		if (mask & IFCAP_VLAN_MTU)
-			if_togglecapenable(ifp, IFCAP_VLAN_MTU);
-		if (mask & IFCAP_RXCSUM)
-			if_togglecapenable(ifp, IFCAP_RXCSUM);
-		if (mask & IFCAP_TXCSUM)
-			if_togglecapenable(ifp, IFCAP_TXCSUM);
-		if ((if_getcapenable(ifp) & IFCAP_TXCSUM))
-			if_sethwassistbits(ifp,
-			    CSUM_IP | CSUM_UDP | CSUM_TCP, 0);
-		else
-			if_sethwassistbits(ifp,
-			    0, CSUM_IP | CSUM_UDP | CSUM_TCP);
+		mask = ifr->ifr_reqcap & if_getcapabilities(ifp);
+		if ((mask & IFCAP_TXCSUM) == 0)
+			mask &= ~IFCAP_TSO4;
+		if ((mask & IFCAP_TXCSUM_IPV6) == 0)
+			mask &= ~IFCAP_TSO6;
+		if_setcapenable(ifp, mask);
+		eqos_hwassist(ifp);
 		break;
 
 	default:
@@ -1413,6 +1521,8 @@ eqos_attach(device_t dev)
 	}
 
 	/* Configure AXI Bus mode parameters */
+	sc->tso = sc->tso && (sc->hw_feature[0] & GMAC_HW_FEATURE0_TXCOSEL) &&
+	    (sc->hw_feature[1] & GMAC_HW_FEATURE1_TSOEN);
 	eqos_axi_configure(sc);
 
 	/* Setup DMA descriptors */
@@ -1470,8 +1580,17 @@ eqos_attach(device_t dev)
 	if_setinitfn(ifp, eqos_init);
 	if_setsendqlen(ifp, TX_DESC_COUNT - 1);
 	if_setsendqready(ifp);
-	if_setcapabilities(ifp, IFCAP_VLAN_MTU /*| IFCAP_HWCSUM*/);
+	if_setcapabilities(ifp, IFCAP_VLAN_MTU);
+	if (sc->tso) {
+		if_setcapabilitiesbit(ifp, IFCAP_TXCSUM | IFCAP_TXCSUM_IPV6 |
+		    IFCAP_TSO, 0);
+		if_sethwtsomax(ifp, IP_MAXPACKET - ETHER_HDR_LEN -
+		    ETHER_VLAN_ENCAP_LEN);
+		if_sethwtsomaxsegcount(ifp, TX_MAX_SEGS);
+		if_sethwtsomaxsegsize(ifp, MCLBYTES);
+	}
 	if_setcapenable(ifp, if_getcapabilities(ifp));
+	eqos_hwassist(ifp);
 
 	/* Attach MII driver */
 	if ((error = mii_attach(sc->dev, &sc->miibus, ifp, eqos_media_change,

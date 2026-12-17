@@ -121,6 +121,7 @@ struct eqos_softc {
 	uint32_t		rxfifo;
 	uint32_t		bursts;
 	bool			aal;
+	bool			tso;
 	bool			reset_pending;
 };
 
