@@ -1851,7 +1851,8 @@ dev/hwt/hwt_record.c		optional hwt
 dev/hwt/hwt_thread.c		optional hwt
 dev/hwt/hwt_vm.c		optional hwt
 dev/ichiic/ig4_acpi.c		optional ig4 acpi iicbus
-dev/ichiic/ig4_iic.c		optional ig4 iicbus
+dev/ichiic/ig4_fdt.c		optional ig4_fdt iicbus fdt clk hwreset
+dev/ichiic/ig4_iic.c		optional ig4 iicbus | ig4_fdt iicbus
 dev/ichiic/ig4_pci.c		optional ig4 pci iicbus
 dev/ichsmb/ichsmb.c		optional ichsmb
 dev/ichsmb/ichsmb_pci.c		optional ichsmb pci

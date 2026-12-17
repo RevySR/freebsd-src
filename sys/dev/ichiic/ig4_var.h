@@ -50,11 +50,12 @@ enum ig4_vers {
 	IG4_APL,
 	IG4_CANNONLAKE,
 	IG4_TIGERLAKE,
-	IG4_GEMINILAKE
+	IG4_GEMINILAKE,
+	IG4_DW
 };
 
 /* Controller has additional registers */
-#define	IG4_HAS_ADDREGS(vers)	((vers) >= IG4_SKYLAKE)
+#define	IG4_HAS_ADDREGS(vers)	((vers) >= IG4_SKYLAKE && (vers) <= IG4_GEMINILAKE)
 
 struct ig4_hw {
 	uint32_t	ic_clock_rate;	/* MHz */
@@ -89,6 +90,8 @@ struct ig4iic_softc {
 	int		intr_type;
 	enum ig4_vers	version;
 	struct ig4_cfg	cfg;
+	struct ig4_hw	dw_hw;
+	uint32_t	dw_speed;
 	uint32_t	intr_mask;
 	uint8_t		last_slave;
 	bool		platform_attached : 1;

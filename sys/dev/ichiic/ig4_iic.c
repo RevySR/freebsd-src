@@ -865,9 +865,15 @@ ig4iic_get_config(ig4iic_softc_t *sc)
 	}
 
 	/* Override hardware config with IC_clock-based counter values */
-	if (ig4_timings < 2 && sc->version < nitems(ig4iic_hw)) {
-		hw = &ig4iic_hw[sc->version];
-		sc->cfg.bus_speed = IG4_CTL_SPEED_FAST;
+	if (ig4_timings < 2 && (sc->version < nitems(ig4iic_hw) ||
+	    sc->version == IG4_DW)) {
+		if (sc->version == IG4_DW) {
+			hw = &sc->dw_hw;
+			sc->cfg.bus_speed = sc->dw_speed;
+		} else {
+			hw = &ig4iic_hw[sc->version];
+			sc->cfg.bus_speed = IG4_CTL_SPEED_FAST;
+		}
 		ig4iic_clk_params(hw, IG4_CTL_SPEED_STD, &sc->cfg.ss_scl_hcnt,
 		    &sc->cfg.ss_scl_lcnt, &sc->cfg.ss_sda_hold);
 		ig4iic_clk_params(hw, IG4_CTL_SPEED_FAST, &sc->cfg.fs_scl_hcnt,
@@ -931,7 +937,8 @@ ig4iic_set_config(ig4iic_softc_t *sc, bool reset, bool force_restore)
 	 * suspend-to-idle (S0ix).  Callers that know the core was idled (the
 	 * resume path) pass force_restore to perform the handshake regardless.
 	 */
-	v = reg_read(sc, IG4_REG_DEVIDLE_CTRL);
+	v = IG4_HAS_ADDREGS(sc->version) ?
+	    reg_read(sc, IG4_REG_DEVIDLE_CTRL) : 0;
 	if (IG4_HAS_ADDREGS(sc->version) &&
 	    (force_restore || (v & IG4_RESTORE_REQUIRED))) {
 		reg_write(sc, IG4_REG_DEVIDLE_CTRL, IG4_DEVICE_IDLE | IG4_RESTORE_REQUIRED);
@@ -1111,6 +1118,7 @@ ig4iic_attach(ig4iic_softc_t *sc)
 	if (error) {
 		device_printf(sc->dev,
 			      "Unable to setup irq: error %d\n", error);
+		goto done;
 	}
 
 	bus_attach_children(sc->dev);
