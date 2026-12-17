@@ -142,6 +142,7 @@ PMC_CLASSDEP_TABLE(iaf, IAF);
 PMC_CLASSDEP_TABLE(k8, K8);
 PMC_CLASSDEP_TABLE(ibs, IBS);
 PMC_CLASSDEP_TABLE(perf, PERF);
+PMC_CLASSDEP_TABLE(riscv, RISCV);
 PMC_CLASSDEP_TABLE(armv7, ARMV7);
 PMC_CLASSDEP_TABLE(armv8, ARMV8);
 PMC_CLASSDEP_TABLE(cmn600_pmu, CMN600_PMU);
@@ -220,6 +221,11 @@ PMC_CLASS_TABLE_DESC(ibs, IBS, ibs, ibs);
 PMC_CLASS_TABLE_DESC(tsc, TSC, tsc, tsc);
 PMC_CLASS_TABLE_DESC(rapl, RAPL, rapl, rapl);
 PMC_CLASS_TABLE_DESC(perf, PERF, perf, perf);
+#endif
+#if defined(__riscv)
+static int riscv_allocate_pmc(enum pmc_event, char *,
+    struct pmc_op_pmcallocate *);
+PMC_CLASS_TABLE_DESC(riscv, RISCV, riscv, riscv);
 #endif
 #if	defined(__arm__)
 PMC_CLASS_TABLE_DESC(cortex_a8, ARMV7, cortex_a8, armv7);
@@ -926,6 +932,36 @@ perf_allocate_pmc(enum pmc_event pe, char *ctrspec,
 }
 #endif
 
+#if defined(__riscv)
+static struct pmc_event_alias riscv_aliases[] = {
+	EV_ALIAS("cycles", "riscv-cpu-cycles"),
+	EV_ALIAS("instructions", "riscv-instructions"),
+	EV_ALIAS("branches", "riscv-branch-instructions"),
+	EV_ALIAS(NULL, NULL)
+};
+
+static int
+riscv_allocate_pmc(enum pmc_event pe, char *spec,
+    struct pmc_op_pmcallocate *pa)
+{
+	char *end;
+	uint64_t raw;
+
+	if (pe == PMC_EV_RISCV_RAW) {
+		if (spec == NULL || *spec == '\0')
+			return (-1);
+		errno = 0;
+		raw = strtoull(spec, &end, 0);
+		if (errno != 0 || *end != '\0' || (raw >> 48) != 0)
+			return (-1);
+		pa->pm_md.pm_riscv_raw = raw;
+	} else if (spec != NULL && *spec != '\0')
+		return (-1);
+	pa->pm_caps |= PMC_CAP_READ | PMC_CAP_WRITE;
+	return (0);
+}
+#endif
+
 static struct pmc_event_alias generic_aliases[] = {
 	EV_ALIAS("instructions",		"SOFT-CLOCK.HARD"),
 	EV_ALIAS(NULL, NULL)
@@ -1496,6 +1532,10 @@ pmc_event_names_of_class(enum pmc_class cl, const char ***eventnames,
 		ev = ibs_event_table;
 		count = PMC_EVENT_TABLE_SIZE(ibs);
 		break;
+	case PMC_CLASS_RISCV:
+		ev = riscv_event_table;
+		count = PMC_EVENT_TABLE_SIZE(riscv);
+		break;
 	case PMC_CLASS_ARMV7:
 		switch (cpu_info.pm_cputype) {
 		default:
@@ -1713,6 +1753,11 @@ pmc_init(void)
 			break;
 #endif
 
+#if defined(__riscv)
+		case PMC_CLASS_RISCV:
+			pmc_class_table[n++] = &riscv_class_table_descr;
+			break;
+#endif
 		case PMC_CLASS_SOFT:
 			pmc_class_table[n++] = &soft_class_table_descr;
 			break;
@@ -1800,6 +1845,11 @@ pmc_init(void)
 #if defined(__amd64__) || defined(__i386__)
 	case PMC_CPU_AMD_K8:
 		PMC_MDEP_INIT(k8);
+		break;
+#endif
+#if defined(__riscv)
+	case PMC_CPU_RISCV_SBI:
+		PMC_MDEP_INIT(riscv);
 		break;
 #endif
 	case PMC_CPU_GENERIC:
@@ -1919,6 +1969,9 @@ _pmc_name_of_event(enum pmc_event pe, enum pmc_cputype cpu)
 	} else if (pe >= PMC_EV_IBS_FIRST && pe <= PMC_EV_IBS_LAST) {
 		ev = ibs_event_table;
 		evfence = ibs_event_table + PMC_EVENT_TABLE_SIZE(ibs);
+	} else if (pe >= PMC_EV_RISCV_FIRST && pe <= PMC_EV_RISCV_LAST) {
+		ev = riscv_event_table;
+		evfence = ev + PMC_EVENT_TABLE_SIZE(riscv);
 	} else if (pe >= PMC_EV_ARMV7_FIRST && pe <= PMC_EV_ARMV7_LAST) {
 		switch (cpu) {
 		case PMC_CPU_ARMV7_CORTEX_A8:

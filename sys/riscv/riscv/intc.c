@@ -34,6 +34,7 @@
  */
 
 #include <sys/cdefs.h>
+#include "opt_hwpmc_hooks.h"
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -50,6 +51,11 @@
 #include <machine/cpufunc.h>
 #include <machine/frame.h>
 #include <machine/intr.h>
+#ifdef HWPMC_HOOKS
+#include <sys/pmckern.h>
+#include <machine/md_var.h>
+#include <machine/thead.h>
+#endif
 
 #include <dev/fdt/simplebus.h>
 
@@ -350,6 +356,17 @@ intc_intr(void *arg)
 
 	active_irq = frame->tf_scause & SCAUSE_CODE;
 
+#ifdef HWPMC_HOOKS
+	if ((active_irq == IRQ_COUNTER_OVERFLOW && has_sscofpmf) ||
+	    (active_irq == THEAD_PMU_IRQ && !has_sscofpmf &&
+	    mvendorid == MVENDORID_THEAD && marchid == 0 && mimpid == 0)) {
+		if (pmc_intr != NULL)
+			pmc_intr(frame);
+		else
+			csr_clear(sie, 1UL << active_irq);
+		return (FILTER_HANDLED);
+	}
+#endif
 	if (active_irq >= INTC_NIRQS)
 		return (FILTER_HANDLED);
 

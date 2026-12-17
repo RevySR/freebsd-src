@@ -28,12 +28,10 @@
 #define	_MACHINE_PMC_MDEP_H_
 
 #define	PMC_MDEP_CLASS_INDEX_RISCV	1
-/*
- * On the RISC-V platform we don't support any PMCs yet.
- */
 #include <dev/hwpmc/hwpmc_riscv.h>
 
 union pmc_md_op_pmcallocate {
+	uint64_t		pm_riscv_raw;
 	uint64_t		__pad[4];
 };
 
@@ -49,14 +47,9 @@ union pmc_md_pmc {
 #define	PMC_IN_KERNEL_STACK(va)	kstack_contains(curthread, (va), sizeof(va))
 #define	PMC_IN_KERNEL(va)	INKERNEL((va))
 #define	PMC_IN_USERSPACE(va)	((va) <= VM_MAXUSER_ADDRESS)
-#define	PMC_TRAPFRAME_TO_PC(TF)	((TF)->tf_ra)
-#define	PMC_TRAPFRAME_TO_FP(TF)	(0)	/* stub */
+#define	PMC_TRAPFRAME_TO_PC(TF)	((TF)->tf_sepc)
+#define	PMC_TRAPFRAME_TO_FP(TF)	((TF)->tf_s[0])
 
-/*
- * Prototypes
- */
-struct pmc_mdep *pmc_riscv_initialize(void);
-void	pmc_riscv_finalize(struct pmc_mdep *_md);
 #endif /* _KERNEL */
 
 #endif /* !_MACHINE_PMC_MDEP_H_ */

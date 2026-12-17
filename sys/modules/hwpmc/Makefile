@@ -30,6 +30,9 @@ SRCS+=	hwpmc_amd.c \
 	hwpmc_uncore.c \
 	hwpmc_x86.c
 
+.elif ${MACHINE_CPUARCH} == "riscv"
+SRCS+=	hwpmc_riscv.c
+
 .elif ${MACHINE_CPUARCH} == "arm"
 SRCS+=	hwpmc_arm.c \
 	hwpmc_armv7.c \

@@ -823,7 +823,12 @@ pmc_force_context_switch(void)
 uint64_t
 pmc_rdtsc(void)
 {
+#ifdef __riscv
+	/* Sampling can reload the cycle counter. Use the time CSR. */
+	return (cpu_ticks());
+#else
 	return (get_cyclecount());
+#endif
 }
 
 /*

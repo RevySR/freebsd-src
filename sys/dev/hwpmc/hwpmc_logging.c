@@ -723,6 +723,8 @@ pmclog_configure_log(struct pmc_mdep *md, struct pmc_owner *po, int logfd)
 	PMCLOG_EMIT32(md->pmd_cputype);
 #if defined(__amd64__)
 	PMCLOG_EMIT64(tsc_freq);
+#elif defined(__riscv)
+	PMCLOG_EMIT64(cpu_tickrate());
 #else
 	/* other architectures will need to fill this in */
 	PMCLOG_EMIT32(0);
