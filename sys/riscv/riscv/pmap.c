@@ -5003,16 +5003,83 @@ restart:
 	rw_runlock(&pvh_global_lock);
 }
 
+/*
+ * The DMAP spans the physical address space but only maps RAM ranges
+ * present at bootstrap. Firmware can reserve tables in the gaps.
+ * The direct map is static, so no page table lock is needed here.
+ */
+bool
+pmap_dmap_contains(vm_paddr_t pa, vm_size_t size)
+{
+	pd_entry_t *l1, *l2;
+	vm_offset_t va, last;
+	pt_entry_t pte;
+
+	if (size == 0 || pa + size < pa || !PHYS_IN_DMAP(pa) ||
+	    !PHYS_IN_DMAP(pa + size - 1))
+		return (false);
+	va = trunc_page(PHYS_TO_DMAP_ADDR(pa));
+	last = PHYS_TO_DMAP_ADDR(pa + size - 1);
+	while (va <= last) {
+		l1 = pmap_l1(kernel_pmap, va);
+		if (l1 == NULL || ((pte = pmap_load(l1)) & PTE_V) == 0)
+			return (false);
+		if ((pte & PTE_RWX) != 0 && (pte & PTE_R) == 0)
+			return (false);
+		if ((pte & PTE_R) != 0) {
+			va = rounddown(va, L1_SIZE) + L1_SIZE;
+			continue;
+		}
+		l2 = pmap_l1_to_l2(l1, va);
+		pte = pmap_load(l2);
+		if ((pte & PTE_V) == 0)
+			return (false);
+		if ((pte & PTE_RWX) != 0 && (pte & PTE_R) == 0)
+			return (false);
+		if ((pte & PTE_R) != 0) {
+			va = rounddown(va, L2_SIZE) + L2_SIZE;
+			continue;
+		}
+		pte = pmap_load(pmap_l2_to_l3(l2, va));
+		if ((pte & (PTE_V | PTE_R)) != (PTE_V | PTE_R))
+			return (false);
+		va += PAGE_SIZE;
+	}
+	return (true);
+}
+
 void *
 pmap_mapbios(vm_paddr_t pa, vm_size_t size)
 {
+	vm_size_t len;
+	void *va;
 
-        return (PHYS_TO_DMAP(pa));
+	if (size == 0 || pa + size < pa || size > SIZE_MAX - 2 * PAGE_MASK)
+		return (NULL);
+	if (pmap_dmap_contains(pa, size))
+		return (PHYS_TO_DMAP(pa));
+	if (early_boot)
+		return (NULL);
+	len = round_page(size + (pa & PAGE_MASK));
+	va = kva_alloc(len);
+	if (va == NULL)
+		return (NULL);
+	pmap_kenter((vm_offset_t)va, len, trunc_page(pa), VM_MEMATTR_DEFAULT);
+	return ((char *)va + (pa & PAGE_MASK));
 }
 
 void
 pmap_unmapbios(void *p, vm_size_t size)
 {
+	vm_offset_t va;
+	vm_size_t len;
+
+	if (VIRT_IN_DMAP((vm_offset_t)p))
+		return;
+	va = trunc_page((vm_offset_t)p);
+	len = round_page(size + ((vm_offset_t)p & PAGE_MASK));
+	pmap_kremove_device(va, len);
+	kva_free((void *)va, len);
 }
 
 /*
