@@ -464,7 +464,7 @@ eqos_setup_rxfilter(struct eqos_softc *sc)
 	if ((if_getflags(ifp) & IFF_PROMISC)) {
 		pfil |= GMAC_MAC_PACKET_FILTER_PR |
 		    GMAC_MAC_PACKET_FILTER_PCF_ALL;
-	} else if ((if_getflags(ifp) & IFF_ALLMULTI)) {
+	} else if (sc->no_hash || (if_getflags(ifp) & IFF_ALLMULTI)) {
 		pfil |= GMAC_MAC_PACKET_FILTER_PM;
 	} else {
 		hash[0] = hash[1] = 0;
@@ -480,8 +480,10 @@ eqos_setup_rxfilter(struct eqos_softc *sc)
 	WR4(sc, GMAC_MAC_ADDRESS0_LOW, val);
 
 	/* Multicast hash filters */
-	WR4(sc, GMAC_MAC_HASH_TABLE_REG0, hash[0]);
-	WR4(sc, GMAC_MAC_HASH_TABLE_REG1, hash[1]);
+	if (!sc->no_hash) {
+		WR4(sc, GMAC_MAC_HASH_TABLE_REG0, hash[0]);
+		WR4(sc, GMAC_MAC_HASH_TABLE_REG1, hash[1]);
+	}
 
 	/* Packet filter config */
 	WR4(sc, GMAC_MAC_PACKET_FILTER, pfil);
@@ -1335,6 +1337,7 @@ eqos_attach(device_t dev)
 	int n;
 
 	/* default values */
+	sc->phy_addr = MII_PHY_ANY;
 	sc->nqueues = 1;
 	sc->axi_wr_limit = 3;
 	sc->axi_rd_limit = 7;
@@ -1365,7 +1368,8 @@ eqos_attach(device_t dev)
 	    GMAC_MAC_VERSION_USERVER_SHIFT;
 	snpsver = ver & GMAC_MAC_VERSION_SNPSVER_MASK;
 
-	if (snpsver != 0x51 && snpsver != 0x52) {
+	if (snpsver != 0x51 && snpsver != 0x52 &&
+	    (sc->platform_version == 0 || snpsver != sc->platform_version)) {
 		device_printf(dev, "EQOS version 0x%02x not supported\n",
 		    snpsver);
 		error = ENXIO;
@@ -1386,7 +1390,10 @@ eqos_attach(device_t dev)
 	mtx_init(&sc->lock, "eqos lock", MTX_NETWORK_LOCK, MTX_DEF);
 	callout_init_mtx(&sc->callout, &sc->lock, 0);
 
-	eqos_get_eaddr(sc, eaddr);
+	if (ETHER_IS_ZERO(sc->mac))
+		eqos_get_eaddr(sc, eaddr);
+	else
+		memcpy(eaddr, sc->mac, sizeof(eaddr));
 	if (bootverbose)
 		device_printf(sc->dev, "Ethernet address %6D\n", eaddr, ":");
 
@@ -1459,8 +1466,8 @@ eqos_attach(device_t dev)
 
 	/* Attach MII driver */
 	if ((error = mii_attach(sc->dev, &sc->miibus, ifp, eqos_media_change,
-	    eqos_media_status, BMSR_DEFCAPMASK, MII_PHY_ANY,
-	    MII_OFFSET_ANY, 0))) {
+	    eqos_media_status, BMSR_DEFCAPMASK, sc->phy_addr,
+	    MII_OFFSET_ANY, sc->mii_flags))) {
 		device_printf(sc->dev, "PHY attach failed\n");
 		goto fail;
 	}
