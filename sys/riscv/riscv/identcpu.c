@@ -184,98 +184,78 @@ static const struct {
 #define	ISA_PREFIX		("rv" __XSTRING(__riscv_xlen))
 #define	ISA_PREFIX_LEN		(sizeof(ISA_PREFIX) - 1)
 
-static __inline int
-parse_ext_s(struct cpu_desc *desc, char *isa, int idx, int len)
+static bool
+isa_ext_match(const char *isa, int len, const char *name)
 {
-#define	CHECK_S_EXT(str, flag)						\
-	do {								\
-		if (strncmp(&isa[idx], (str),				\
-		    MIN(strlen(str), len - idx)) == 0) {		\
-			desc->smode_extensions |= flag;			\
-			return (idx + strlen(str));			\
-		}							\
-	} while (0)
+	size_t n;
 
-	/* Check for known/supported extensions. */
-	CHECK_S_EXT("sstc",	SV_SSTC);
-	CHECK_S_EXT("svnapot",	SV_SVNAPOT);
-	CHECK_S_EXT("svpbmt",	SV_SVPBMT);
-	CHECK_S_EXT("svinval",	SV_SVINVAL);
-	CHECK_S_EXT("sscofpmf",	SV_SSCOFPMF);
+	n = strlen(name);
+	if (n > len || memcmp(isa, name, n) != 0)
+		return (false);
+	if (n == len || isa[n] == '_')
+		return (true);
+	if (!isdigit(isa[n]))
+		return (false);
+	while (n < len && isdigit(isa[n]))
+		n++;
+	if (n < len && isa[n] == 'p') {
+		n++;
+		if (n == len || !isdigit(isa[n]))
+			return (false);
+		while (n < len && isdigit(isa[n]))
+			n++;
+	}
+	return (n == len || isa[n] == '_');
+}
 
-#undef CHECK_S_EXT
+static int
+parse_multi_ext(struct cpu_desc *desc, const char *isa, int idx, int len)
+{
+	const char *ext;
+	int left;
 
-	/*
-	 * Proceed to the next multi-letter extension or the end of the
-	 * string.
-	 */
-	while (isa[idx] != '_' && idx < len) {
-		idx++;
+	ext = &isa[idx];
+	left = len - idx;
+	switch (*ext) {
+	case 's':
+		if (isa_ext_match(ext, left, "sstc"))
+			desc->smode_extensions |= SV_SSTC;
+		else if (isa_ext_match(ext, left, "svnapot"))
+			desc->smode_extensions |= SV_SVNAPOT;
+		else if (isa_ext_match(ext, left, "svpbmt"))
+			desc->smode_extensions |= SV_SVPBMT;
+		else if (isa_ext_match(ext, left, "svinval"))
+			desc->smode_extensions |= SV_SVINVAL;
+		else if (isa_ext_match(ext, left, "sscofpmf"))
+			desc->smode_extensions |= SV_SSCOFPMF;
+		break;
+	case 'z':
+		if (isa_ext_match(ext, left, "zicbom"))
+			desc->z_extensions |= Z_ZICBOM;
+		else if (isa_ext_match(ext, left, "zicboz"))
+			desc->z_extensions |= Z_ZICBOZ;
+		else if (isa_ext_match(ext, left, "zicbop"))
+			desc->z_extensions |= Z_ZICBOP;
+		break;
 	}
 
+	/* Skip the entire token, including any version suffix. */
+	while (idx < len && isa[idx] != '_')
+		idx++;
 	return (idx);
 }
 
-static __inline int
-parse_ext_x(struct cpu_desc *desc __unused, char *isa, int idx, int len)
+static int
+parse_ext_version(const char *isa, int idx, int len)
 {
-	/*
-	 * Proceed to the next multi-letter extension or the end of the
-	 * string.
-	 */
-	while (isa[idx] != '_' && idx < len) {
+
+	while (idx < len && isdigit(isa[idx]))
 		idx++;
+	if (idx < len && isa[idx] == 'p') {
+		idx++;
+		while (idx < len && isdigit(isa[idx]))
+			idx++;
 	}
-
-	return (idx);
-}
-
-static __inline int
-parse_ext_z(struct cpu_desc *desc __unused, char *isa, int idx, int len)
-{
-#define	CHECK_Z_EXT(str, flag)						\
-	do {								\
-		if (strncmp(&isa[idx], (str),				\
-		    MIN(strlen(str), len - idx)) == 0) {		\
-			desc->z_extensions |= flag;			\
-			return (idx + strlen(str));			\
-		}							\
-	} while (0)
-
-	/* Check for known/supported extensions. */
-	CHECK_Z_EXT("zicbom",	Z_ZICBOM);
-	CHECK_Z_EXT("zicboz",	Z_ZICBOZ);
-	CHECK_Z_EXT("zicbop",	Z_ZICBOP);
-
-#undef CHECK_Z_EXT
-	/*
-	 * Proceed to the next multi-letter extension or the end of the
-	 * string.
-	 */
-	while (isa[idx] != '_' && idx < len) {
-		idx++;
-	}
-
-	return (idx);
-}
-
-static __inline int
-parse_ext_version(char *isa, int idx, u_int *majorp __unused,
-    u_int *minorp __unused)
-{
-	/* Major version. */
-	while (isdigit(isa[idx]))
-		idx++;
-
-	if (isa[idx] != 'p')
-		return (idx);
-	else
-		idx++;
-
-	/* Minor version. */
-	while (isdigit(isa[idx]))
-		idx++;
-
 	return (idx);
 }
 
@@ -312,29 +292,17 @@ parse_riscv_isa(struct cpu_desc *desc, char *isa, int len)
 			 * single-letter extensions. Detect and skip both 's'
 			 * and 'u'.
 			 */
-			if (isa[i - 1] != '_' && isa[i + 1] == 'u') {
+			if (i > 0 && i + 1 < len && isa[i - 1] != '_' &&
+			    isa[i + 1] == 'u') {
 				i += 2;
 				continue;
 			}
 
-			/*
-			 * Supervisor-level extension namespace.
-			 */
-			i = parse_ext_s(desc, isa, i, len);
-			break;
+			/* FALLTHROUGH */
 		case 'x':
-			/*
-			 * Custom extension namespace. For now, we ignore
-			 * these.
-			 */
-			i = parse_ext_x(desc, isa, i, len);
-			break;
 		case 'z':
-			/*
-			 * Multi-letter standard extension namespace.
-			 */
-			i = parse_ext_z(desc, isa, i, len);
-			break;
+			i = parse_multi_ext(desc, isa, i, len);
+			continue;
 		case '_':
 			i++;
 			continue;
@@ -344,7 +312,7 @@ parse_riscv_isa(struct cpu_desc *desc, char *isa, int len)
 			break;
 		}
 
-		i = parse_ext_version(isa, i, NULL, NULL);
+		i = parse_ext_version(isa, i, len);
 	}
 
 	return (0);
@@ -391,8 +359,9 @@ parse_isa_extensions(phandle_t node, u_int cpu, struct cpu_desc *desc)
 	    sizeof(isa_extensions));
 	if (len == -1)
 		return (ESRCH);
-	if (len > sizeof(isa_extensions))
-		panic("isa_extensions string truncated");
+	if (len <= 0 || len > sizeof(isa_extensions) ||
+	    isa_extensions[len - 1] != '\0')
+		return (EINVAL);
 
 	for (i = 0; i < len; i++)
 		isa_extensions[i] = tolower(isa_extensions[i]);
@@ -426,8 +395,10 @@ parse_riscv_isa_legacy(phandle_t node, u_int cpu, struct cpu_desc *desc)
 		    "for CPU %d, hart %u\n", __func__, cpu, hart);
 		return (ESRCH);
 	}
-	if (len > sizeof(isa_extensions))
-		panic("isa string truncated");
+	if (len <= ISA_PREFIX_LEN || len > sizeof(isa_extensions) ||
+	    isa_extensions[len - 1] != '\0')
+		return (EINVAL);
+	len--;
 
 	if (bootverbose)
 		printf("hart %d isa: %s\n", hart, isa_extensions);
