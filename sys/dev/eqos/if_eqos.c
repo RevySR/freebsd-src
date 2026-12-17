@@ -354,6 +354,8 @@ eqos_setup_rxdesc(struct eqos_queue *q, int index, bus_addr_t paddr)
 	bus_dmamap_sync(q->rx.desc_tag, q->rx.desc_map, BUS_DMASYNC_PREWRITE);
 	q->rx.desc_ring[index].des3 =
 	    htole32(EQOS_RDES3_OWN | EQOS_RDES3_IOC | EQOS_RDES3_BUF1V);
+	bus_dmamap_sync(q->rx.desc_tag, q->rx.desc_map,
+	    BUS_DMASYNC_PREREAD | BUS_DMASYNC_PREWRITE);
 }
 
 static int
@@ -866,6 +868,8 @@ eqos_rxintr(struct eqos_queue *q)
 
 	EQOS_ASSERT_LOCKED(sc);
 	while ((if_getdrvflags(ifp) & IFF_DRV_RUNNING) != 0) {
+		bus_dmamap_sync(q->rx.desc_tag, q->rx.desc_map,
+		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 		head = q->rx.head;
 		rdes3 = le32toh(q->rx.desc_ring[head].des3);
 		if ((rdes3 & EQOS_RDES3_OWN) != 0)
@@ -875,8 +879,13 @@ eqos_rxintr(struct eqos_queue *q)
 		m = slot->mbuf;
 		bus_dmamap_sync(q->rx.buf_tag, slot->map, BUS_DMASYNC_POSTREAD);
 		length = rdes3 & EQOS_RDES3_LENGTH_MASK;
-		if ((rdes3 & (EQOS_RDES3_RE | EQOS_RDES3_OE)) != 0 ||
-		    length < ETHER_CRC_LEN || length > m->m_len) {
+		/* This receive path handles exactly one descriptor per frame. */
+		if ((rdes3 & (EQOS_RDES3_CONTEXT | EQOS_RDES3_ES |
+		    EQOS_RDES3_CRC | EQOS_RDES3_GP | EQOS_RDES3_RE |
+		    EQOS_RDES3_OE)) != 0 ||
+		    (rdes3 & (EQOS_RDES3_FD | EQOS_RDES3_LD)) !=
+		    (EQOS_RDES3_FD | EQOS_RDES3_LD) ||
+		    length < ETHER_HDR_LEN + ETHER_CRC_LEN || length > m->m_len) {
 			if_inc_counter(ifp, IFCOUNTER_IERRORS, 1);
 			m = NULL;
 		} else {
