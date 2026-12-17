@@ -72,6 +72,17 @@ struct eqos_ring {
 	u_int			tail;
 };
 
+#define	EQOS_MAX_QUEUES	8
+
+struct eqos_queue {
+	struct eqos_softc	*sc;
+	u_int			index;
+	int			tx_watchdog;
+	struct eqos_ring	tx;
+	struct eqos_ring	rx;
+	bus_dmamap_t		rx_spare;
+};
+
 struct eqos_softc {
 	device_t		dev;
 	struct resource 	*res[EQOS_RES_COUNT];
@@ -84,7 +95,6 @@ struct eqos_softc {
 	uint32_t		csr_clock_range;
 	uint32_t		hw_feature[4];
 	bool			link_up;
-	int			tx_watchdog;
 
 	bool			thresh_dma_mode;
 	bool			pblx8;
@@ -98,11 +108,15 @@ struct eqos_softc {
 	struct mtx		lock;
 	struct callout		callout;
 
-	struct eqos_ring	tx;
-	struct eqos_ring	rx;
-	bus_dmamap_t		rx_spare;
+	struct eqos_queue	*queues;
+	u_int			nqueues;
+	uint32_t		txfifo;
+	uint32_t		rxfifo;
+	bool			reset_pending;
 };
 
 DECLARE_CLASS(eqos_driver);
+int eqos_attach(device_t);
+int eqos_detach(device_t);
 
 #endif

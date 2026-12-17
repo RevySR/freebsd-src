@@ -66,6 +66,11 @@
 #define	 GMAC_MAC_Q0_TX_FLOW_CTRL_TFE		(1U << 1)
 #define	GMAC_MAC_RX_FLOW_CTRL			0x0090
 #define	 GMAC_MAC_RX_FLOW_CTRL_RFE		(1U << 0)
+#define	GMAC_RXQ_PRIORITY(n)			(0xa8 + 4 * ((n) / 4))
+#define	GMAC_MTL_RXQ_DMA_MAP(n)			(0xc30 + 4 * ((n) / 4))
+#define	GMAC_MTL_TXQ0_WEIGHT			0xd18
+#define	GMAC_MTL_TQS_SHIFT			16
+#define	GMAC_MTL_RQS_SHIFT			20
 #define	GMAC_RXQ_CTRL0				0x00A0
 #define	 GMAC_RXQ_CTRL0_EN_MASK			0x3
 #define	 GMAC_RXQ_CTRL0_EN_DCB			0x2
