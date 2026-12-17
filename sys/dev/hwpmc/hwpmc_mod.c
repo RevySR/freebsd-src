@@ -6178,8 +6178,14 @@ load(struct module *module __unused, int cmd, void *arg __unused)
 			PMCDBG0(MOD,INI,1, "unloaded");
 		break;
 	case MOD_SHUTDOWN:
-		/* Shutdown cannot be vetoed by PMC owners. */
-		sx_xlock(&pmc_sx);
+		/*
+		 * module_shutdown() holds the module list lock. Sampling
+		 * takes pmc_sx before the linker and module list locks.
+		 * Never wait for a sampler here. Shutdown does not unload
+		 * the module, so its hooks can stay installed if busy.
+		 */
+		if (!sx_try_xlock(&pmc_sx))
+			break;
 		pmc_cleanup();
 		PMCDBG0(MOD,INI,1, "unloaded");
 		break;
