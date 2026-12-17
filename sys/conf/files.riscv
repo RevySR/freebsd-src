@@ -78,6 +78,7 @@ riscv/riscv/identcpu.c		standard
 riscv/riscv/locore.S		standard	no-obj
 riscv/riscv/machdep.c		standard
 riscv/riscv/minidump_machdep.c	standard
+riscv/riscv/fdt_numa.c		optional	fdt numa
 riscv/riscv/mp_machdep.c	optional	smp
 riscv/riscv/mem.c		standard
 riscv/riscv/nexus.c		standard

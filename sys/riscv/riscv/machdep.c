@@ -639,6 +639,9 @@ initriscv(struct riscv_bootparams *rvbp)
 	physmem_init_kernel_globals();
 
 	cninit();
+#if defined(FDT) && defined(NUMA)
+	riscv_numa_init();
+#endif
 
 	/*
 	 * Dump the boot metadata. We have to wait for cninit() since console

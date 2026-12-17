@@ -44,6 +44,7 @@
 #include <sys/bus.h>
 #include <sys/cpu.h>
 #include <sys/cpuset.h>
+#include <sys/domainset.h>
 #include <sys/intr.h>
 #include <sys/kernel.h>
 #include <sys/ktr.h>
@@ -60,12 +61,15 @@
 #include <vm/vm_kern.h>
 #include <vm/vm_map.h>
 
+#include <machine/machdep.h>
 #include <machine/smp.h>
 #include <machine/sbi.h>
 
 #ifdef FDT
 #include <dev/ofw/openfirm.h>
 #include <dev/ofw/ofw_cpu.h>
+
+static phandle_t l2_cache[MAXCPU];
 #endif
 
 #define	MP_BOOTSTACK_SIZE	(kstack_pages * PAGE_SIZE)
@@ -311,11 +315,74 @@ ipi_hardclock(void *dummy __unused)
 	hardclockintr();
 }
 
+#ifdef FDT
+static void
+cpu_l2_topo(struct cpu_group *parent)
+{
+	struct cpu_group *group;
+	phandle_t ids[MAXCPU];
+	int cpu, i, n;
+
+	/* Group logical CPUs by the cache they reference, regardless of ID. */
+	n = 0;
+	CPU_FOREACH_ISSET(cpu, &parent->cg_mask) {
+		if (l2_cache[cpu] <= 0)
+			return;
+		for (i = 0; i < n; i++)
+			if (ids[i] == l2_cache[cpu])
+				break;
+		if (i == n)
+			ids[n++] = l2_cache[cpu];
+	}
+	if (n < 2 || n == parent->cg_count)
+		return;
+	parent->cg_child = smp_topo_alloc(n);
+	parent->cg_children = n;
+	for (i = 0; i < n; i++) {
+		group = &parent->cg_child[i];
+		group->cg_parent = parent;
+		group->cg_level = CG_SHARE_L2;
+		CPU_FOREACH_ISSET(cpu, &parent->cg_mask) {
+			if (l2_cache[cpu] == ids[i])
+				CPU_SET(cpu, &group->cg_mask);
+		}
+		group->cg_count = CPU_COUNT(&group->cg_mask);
+	}
+}
+#endif
+
 struct cpu_group *
 cpu_topo(void)
 {
+	struct cpu_group *top;
+#ifdef NUMA
+	struct cpu_group *dom;
+	int i;
+#endif
 
-	return (smp_topo_none());
+	top = smp_topo_none();
+#ifdef NUMA
+	if (vm_ndomains > 1) {
+		top->cg_child = smp_topo_alloc(vm_ndomains);
+		for (i = 0; i < vm_ndomains; i++) {
+			if (CPU_EMPTY(&cpuset_domain[i]))
+				continue;
+			dom = &top->cg_child[top->cg_children++];
+			dom->cg_parent = top;
+			dom->cg_flags = CG_FLAG_NODE;
+			CPU_COPY(&cpuset_domain[i], &dom->cg_mask);
+			dom->cg_count = CPU_COUNT(&dom->cg_mask);
+#ifdef FDT
+			cpu_l2_topo(dom);
+#endif
+		}
+		return (top);
+	}
+#endif
+#ifdef FDT
+	cpu_l2_topo(top);
+#endif
+	return (top);
 }
 
 /* Determine if we running MP machine */
@@ -347,6 +414,8 @@ cpu_init_fdt(u_int id, phandle_t node, u_int addr_size, pcell_t *reg)
 	struct pcpu *pcpup;
 	vm_paddr_t start_addr;
 	uint64_t hart;
+	phandle_t cache;
+	pcell_t ref, level;
 	u_int cpuid;
 	int naps;
 	int error;
@@ -371,10 +440,6 @@ cpu_init_fdt(u_int id, phandle_t node, u_int addr_size, pcell_t *reg)
 
 	KASSERT(hart < MAXCPU, ("Too many harts."));
 
-	/* We are already running on this cpu */
-	if (hart == boot_hart)
-		return (true);
-
 	/*
 	 * Rotate the CPU IDs to put the boot CPU as CPU 0.
 	 * We keep the other CPUs ordered.
@@ -384,6 +449,16 @@ cpu_init_fdt(u_int id, phandle_t node, u_int addr_size, pcell_t *reg)
 	/* Check if we are able to start this cpu */
 	if (cpuid > mp_maxid)
 		return (false);
+
+	if (OF_getencprop(node, "next-level-cache", &ref, sizeof(ref)) ==
+	    sizeof(ref)) {
+		cache = OF_node_from_xref(ref);
+		if (cache > 0 && OF_getencprop(cache, "cache-level", &level,
+		    sizeof(level)) == sizeof(level) && level == 2)
+			l2_cache[cpuid] = cache;
+	}
+	if (hart == boot_hart)
+		return (true);
 
 	/*
 	 * Depending on the SBI implementation, APs are waiting either in
@@ -405,11 +480,17 @@ cpu_init_fdt(u_int id, phandle_t node, u_int addr_size, pcell_t *reg)
 	pcpup = &__pcpu[cpuid];
 	pcpu_init(pcpup, cpuid, sizeof(struct pcpu));
 	pcpup->pc_hart = hart;
+#ifdef NUMA
+	pcpup->pc_domain = riscv_hart_domain(hart);
+	CPU_SET(cpuid, &cpuset_domain[pcpup->pc_domain]);
+#endif
 
-	dpcpu[cpuid - 1] = kmem_malloc(DPCPU_SIZE, M_WAITOK | M_ZERO);
+	dpcpu[cpuid - 1] = kmem_malloc_domainset(
+	    DOMAINSET_PREF(pcpup->pc_domain), DPCPU_SIZE, M_WAITOK | M_ZERO);
 	dpcpu_init(dpcpu[cpuid - 1], cpuid);
 
-	bootstacks[cpuid] = kmem_malloc(MP_BOOTSTACK_SIZE, M_WAITOK | M_ZERO);
+	bootstacks[cpuid] = kmem_malloc_domainset(
+	    DOMAINSET_PREF(pcpup->pc_domain), MP_BOOTSTACK_SIZE, M_WAITOK | M_ZERO);
 
 	naps = atomic_load_int(&aps_started);
 	bootstack = (char *)bootstacks[cpuid] + MP_BOOTSTACK_SIZE;
@@ -439,6 +520,9 @@ cpu_mp_start(void)
 	mtx_init(&ap_boot_mtx, "ap boot", NULL, MTX_SPIN);
 
 	CPU_SET(0, &all_cpus);
+#ifdef NUMA
+	CPU_SET(0, &cpuset_domain[PCPU_GET(domain)]);
+#endif
 	CPU_SET(boot_hart, &all_harts);
 
 	switch(cpu_enum_method) {

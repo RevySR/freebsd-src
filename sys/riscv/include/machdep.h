@@ -42,6 +42,8 @@ struct riscv_bootparams {
 	vm_offset_t	modulep;	/* loader(8) metadata */
 };
 
+void riscv_numa_init(void);
+int riscv_hart_domain(u_int);
 void initriscv(struct riscv_bootparams *);
 
 #endif /* _MACHINE_MACHDEP_H_ */
