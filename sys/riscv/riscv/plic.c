@@ -44,6 +44,7 @@
 
 #include <machine/bus.h>
 #include <machine/intr.h>
+#include <machine/plic.h>
 
 #include <dev/ofw/openfirm.h>
 #include <dev/ofw/ofw_bus.h>
@@ -85,6 +86,8 @@ struct plic_irqsrc {
 	struct intr_irqsrc	isrc;
 	u_int			irq;
 	u_int			trigtype;
+	plic_ack_t		*ack;
+	void			*ack_arg;
 };
 
 struct plic_context {
@@ -155,6 +158,55 @@ plic_get_hartid(device_t dev, phandle_t intc)
 	return (hart);
 }
 
+/*
+ * Reserve a bank of edge inputs for an MSI controller.  The PLIC
+ * continues to manage masking and CPU affinity for these sources.
+ * Both controllers are permanent and attach before PCI enumeration.
+ */
+int
+plic_claim_msi(device_t dev, u_int first, u_int count,
+    struct intr_irqsrc **isrcs, plic_ack_t *ack, void *arg)
+{
+	struct plic_softc *sc;
+	struct plic_irqsrc *src;
+	u_int i;
+
+	sc = device_get_softc(dev);
+	if (first == 0 || first > sc->ndev || count == 0 ||
+	    count > sc->ndev - first + 1)
+		return (EINVAL);
+	for (i = 0; i < count; i++) {
+		src = &sc->isrcs[first + i];
+		if (src->trigtype != 0 || src->isrc.isrc_handlers != 0)
+			return (EBUSY);
+	}
+	for (i = 0; i < count; i++) {
+		src = &sc->isrcs[first + i];
+		src->trigtype = IRQ_TYPE_EDGE_RISING;
+		src->ack_arg = arg;
+		src->ack = ack;
+		isrcs[i] = &src->isrc;
+	}
+	return (0);
+}
+
+/* Roll back a bank reservation if the MSI controller cannot attach. */
+void
+plic_unclaim_msi(u_int count, struct intr_irqsrc **isrcs)
+{
+	struct plic_irqsrc *src;
+	u_int i;
+
+	for (i = 0; i < count; i++) {
+		src = (struct plic_irqsrc *)isrcs[i];
+		MPASS(src->isrc.isrc_handlers == 0);
+		src->ack = NULL;
+		src->ack_arg = NULL;
+		src->trigtype = 0;
+		isrcs[i] = NULL;
+	}
+}
+
 static inline void
 plic_irq_dispatch(struct plic_softc *sc, u_int irq,
     struct trapframe *tf)
@@ -163,6 +215,14 @@ plic_irq_dispatch(struct plic_softc *sc, u_int irq,
 
 	src = &sc->isrcs[irq];
 
+	/*
+	 * C900 does not queue another edge while an input is claimed.
+	 * Rearm it before the device driver drains the completion queue.
+	 */
+	if (src->ack != NULL) {
+		src->ack(src->ack_arg, irq);
+		WR4(sc, PLIC_CLAIM(sc, PCPU_GET(cpuid)), irq);
+	}
 	if (intr_isrc_dispatch(&src->isrc, tf) != 0)
 		device_printf(sc->dev, "Stray irq %u detected\n", irq);
 }
@@ -264,6 +324,8 @@ plic_map_intr(device_t dev, struct intr_map_data *data,
 		return (EINVAL);
 	}
 
+	if (sc->isrcs[irq].ack != NULL)
+		return (EBUSY);
 	sc->isrcs[irq].trigtype = type;
 	*isrcp = &sc->isrcs[irq].isrc;
 
@@ -440,8 +502,11 @@ plic_attach(device_t dev)
 	if (pic == NULL)
 		return (ENXIO);
 
-	return (bus_setup_intr(dev, sc->irq_res, INTR_TYPE_CLK | INTR_MPSAFE,
-	    plic_intr, NULL, sc, &sc->ih));
+	error = bus_setup_intr(dev, sc->irq_res, INTR_TYPE_CLK | INTR_MPSAFE,
+	    plic_intr, NULL, sc, &sc->ih);
+	if (error == 0)
+		OF_device_register_xref(xref, dev);
+	return (error);
 }
 
 static void
@@ -463,8 +528,9 @@ plic_post_ithread(device_t dev, struct intr_irqsrc *isrc)
 
 	cpu = CPU_FFS(&isrc->isrc_cpu) - 1;
 
-	/* Complete the interrupt. */
-	WR4(sc, PLIC_CLAIM(sc, cpu), src->irq);
+	/* MSI sources were completed before dispatch. */
+	if (src->ack == NULL)
+		WR4(sc, PLIC_CLAIM(sc, cpu), src->irq);
 	plic_enable_intr(dev, isrc);
 }
 
