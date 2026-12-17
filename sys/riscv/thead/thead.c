@@ -27,10 +27,16 @@
  * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
  * SUCH DAMAGE.
  */
+#include "opt_platform.h"
+
 #include <sys/param.h>
 #include <sys/systm.h>
 
 #include <machine/thead.h>
+#ifdef FDT
+#include <dev/ofw/openfirm.h>
+#include <dev/ofw/ofw_bus_subr.h>
+#endif
 
 bool has_errata_thead_pbmt = false;
 
@@ -97,5 +103,10 @@ thead_setup_cache(void)
 	thead_ops.dcache_inv_range = thead_cpu_dcache_inv_range;
 	thead_ops.dcache_wb_range = thead_cpu_dcache_wb_range;
 
+#ifdef FDT
+	/* SG2042 needs a clean and invalidate for writeback as well. */
+	if (ofw_bus_node_is_compatible(OF_finddevice("/"), "sophgo,sg2042"))
+		thead_ops.dcache_wb_range = thead_cpu_dcache_wbinv_range;
+#endif
 	riscv_cache_install_hooks(&thead_ops, THEAD_DCACHE_SIZE);
 }
