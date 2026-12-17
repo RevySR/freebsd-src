@@ -59,6 +59,9 @@
 #define	FL_ERASE_32K		0x02
 #define	FL_ENABLE_4B_ADDR	0x04
 #define	FL_DISABLE_4B_ADDR	0x08
+#define	FL_4B_OPCODES		0x10
+#define	FL_QUAD_4B		0x20	/* 1-1-4 with no mode change */
+#define	FL_4B_ADDR		(FL_ENABLE_4B_ADDR | FL_4B_OPCODES)
 
 /*
  * Define the sectorsize to be a smaller size rather than the flash
@@ -89,6 +92,8 @@ struct mx25l_softc
 	struct proc	*sc_p;
 	struct bio_queue_head sc_bio_queue;
 	unsigned int	sc_flags;
+	uint8_t		sc_read_op;
+	uint8_t		sc_program_op;
 	unsigned int	sc_taskstate;
 	uint8_t		sc_dummybuf[FLASH_PAGE_SIZE];
 };
@@ -150,6 +155,8 @@ static struct mx25l_flash_ident flash_devices[] = {
 
 	/* GigaDevice */
 	{ "gd25q64",	0xc8, 0x4017, 64 * 1024, 128, FL_ERASE_4K },
+	{ "gd25lb512",	0xc8, 0x671a, 64 * 1024, 1024,
+	    FL_ERASE_4K | FL_4B_OPCODES | FL_QUAD_4B },
 	{ "gd25q128",	0xc8, 0x4018, 64 * 1024, 256, FL_ERASE_4K },
 
 	/* Integrated Silicon Solution */
@@ -255,14 +262,16 @@ mx25l_erase_cmd(struct mx25l_softc *sc, off_t sector)
 	cmd.tx_cmd = txBuf;
 	cmd.rx_cmd = rxBuf;
 
-	if (sc->sc_flags & FL_ERASE_4K)
+	if (sc->sc_flags & FL_4B_OPCODES)
+		txBuf[0] = CMD_BLOCK_4K_ERASE_4B;
+	else if (sc->sc_flags & FL_ERASE_4K)
 		txBuf[0] = CMD_BLOCK_4K_ERASE;
 	else if (sc->sc_flags & FL_ERASE_32K)
 		txBuf[0] = CMD_BLOCK_32K_ERASE;
 	else
 		txBuf[0] = CMD_SECTOR_ERASE;
 
-	if (sc->sc_flags & FL_ENABLE_4B_ADDR) {
+	if (sc->sc_flags & FL_4B_ADDR) {
 		cmd.rx_cmd_sz = 5;
 		cmd.tx_cmd_sz = 5;
 		txBuf[1] = ((sector >> 24) & 0xff);
@@ -286,11 +295,11 @@ static int
 mx25l_write(struct mx25l_softc *sc, off_t offset, caddr_t data, off_t count)
 {
 	uint8_t txBuf[8], rxBuf[8];
-	struct spi_command cmd;
+	struct spi_command cmd = SPI_COMMAND_INITIALIZER;
 	off_t bytes_to_write;
 	int err = 0;
 
-	if (sc->sc_flags & FL_ENABLE_4B_ADDR) {
+	if (sc->sc_flags & FL_4B_ADDR) {
 		cmd.tx_cmd_sz = 5;
 		cmd.rx_cmd_sz = 5;
 	} else {
@@ -317,8 +326,8 @@ mx25l_write(struct mx25l_softc *sc, off_t offset, caddr_t data, off_t count)
 				break;
 		}
 
-		txBuf[0] = CMD_PAGE_PROGRAM;
-		if (sc->sc_flags & FL_ENABLE_4B_ADDR) {
+		txBuf[0] = sc->sc_program_op;
+		if (sc->sc_flags & FL_4B_ADDR) {
 			txBuf[1] = (offset >> 24) & 0xff;
 			txBuf[2] = (offset >> 16) & 0xff;
 			txBuf[3] = (offset >> 8) & 0xff;
@@ -365,7 +374,7 @@ static int
 mx25l_read(struct mx25l_softc *sc, off_t offset, caddr_t data, off_t count)
 {
 	uint8_t txBuf[8], rxBuf[8];
-	struct spi_command cmd;
+	struct spi_command cmd = SPI_COMMAND_INITIALIZER;
 	int err = 0;
 
 	/*
@@ -377,8 +386,8 @@ mx25l_read(struct mx25l_softc *sc, off_t offset, caddr_t data, off_t count)
 	    offset % sc->sc_disk->d_sectorsize != 0)
 		return (EIO);
 
-	txBuf[0] = CMD_FAST_READ;
-	if (sc->sc_flags & FL_ENABLE_4B_ADDR) {
+	txBuf[0] = sc->sc_read_op;
+	if (sc->sc_flags & FL_4B_ADDR) {
 		cmd.tx_cmd_sz = 6;
 		cmd.rx_cmd_sz = 6;
 
@@ -471,6 +480,26 @@ found:
 	return (0);
 }
 
+static void
+mx25l_select_ops(struct mx25l_softc *sc)
+{
+
+	sc->sc_read_op = (sc->sc_flags & FL_4B_OPCODES) ?
+	    CMD_FAST_READ_4B : CMD_FAST_READ;
+	sc->sc_program_op = (sc->sc_flags & FL_4B_OPCODES) ?
+	    CMD_PAGE_PROGRAM_4B : CMD_PAGE_PROGRAM;
+	if ((sc->sc_flags & FL_QUAD_4B) == 0)
+		return;
+
+	/* Select both opcodes before any erase or program command. */
+	if (SPIBUS_SUPPORTS_OP(sc->sc_parent, sc->sc_dev,
+	    CMD_READ_4B_QUAD_OUTPUT, 4))
+		sc->sc_read_op = CMD_READ_4B_QUAD_OUTPUT;
+	if (SPIBUS_SUPPORTS_OP(sc->sc_parent, sc->sc_dev,
+	    CMD_QUAD_PAGE_PROGRAM, 4))
+		sc->sc_program_op = CMD_QUAD_PAGE_PROGRAM;
+}
+
 static int
 mx25l_attach(device_t dev)
 {
@@ -492,6 +521,7 @@ mx25l_attach(device_t dev)
 		return (err);
 
 	sc->sc_flags = ident->flags;
+	mx25l_select_ops(sc);
 
 	if (sc->sc_flags & FL_ERASE_4K)
 		sc->sc_erasesize = 4 * 1024;
