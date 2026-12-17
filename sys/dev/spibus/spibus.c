@@ -230,6 +230,15 @@ spibus_transfer_impl(device_t dev, device_t child, struct spi_command *cmd)
 	return (SPIBUS_TRANSFER(device_get_parent(dev), child, cmd));
 }
 
+static bool
+spibus_supports_op_impl(device_t dev, device_t child, uint8_t opcode,
+    u_int width)
+{
+
+	return (SPIBUS_SUPPORTS_OP(device_get_parent(dev), child, opcode,
+	    width));
+}
+
 static device_method_t spibus_methods[] = {
 	/* Device interface */
 	DEVMETHOD(device_probe,		spibus_probe),
@@ -261,6 +270,7 @@ static device_method_t spibus_methods[] = {
 	DEVMETHOD(bus_hinted_child,	spibus_hinted_child),
 
 	/* spibus interface */
+	DEVMETHOD(spibus_supports_op,	spibus_supports_op_impl),
 	DEVMETHOD(spibus_transfer,	spibus_transfer_impl),
 
 	DEVMETHOD_END

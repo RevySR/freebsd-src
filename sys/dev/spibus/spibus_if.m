@@ -37,3 +37,23 @@ METHOD int transfer {
 	device_t child;
 	struct spi_command *cmd;
 };
+
+#
+# Query optional flash commands, including SFDP and multi-lane transfers.
+# Command and address use one lane. Width describes the data phase.
+#
+CODE {
+	static bool
+	spibus_no_optional_ops(device_t dev, device_t child, uint8_t opcode,
+	    u_int width)
+	{
+		return (false);
+	}
+};
+
+METHOD bool supports_op {
+	device_t dev;
+	device_t child;
+	uint8_t opcode;
+	u_int width;
+} DEFAULT spibus_no_optional_ops;

@@ -37,6 +37,7 @@
 #define CMD_WRITE_DISABLE	0x04
 #define CMD_READ_IDENT		0x9F
 #define CMD_READ_STATUS		0x05
+#define	CMD_READ_SFDP		0x5a
 #define CMD_WRITE_STATUS	0x01
 #define CMD_READ		0x03
 #define CMD_FAST_READ		0x0B
