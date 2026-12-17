@@ -178,8 +178,8 @@ init_secondary(uint64_t hart)
 	csr_set(sip, SIE_SSIE);
 
 	/* Signal the BSP and spin until it has released all APs. */
-	atomic_add_int(&aps_started, 1);
-	while (!atomic_load_int(&aps_ready))
+	atomic_add_rel_int(&aps_started, 1);
+	while (!atomic_load_acq_int(&aps_ready))
 		__asm __volatile("wfi");
 
 	/*
@@ -413,10 +413,11 @@ cpu_init_fdt(u_int id, phandle_t node, u_int addr_size, pcell_t *reg)
 
 	if (bootverbose)
 		printf("Starting CPU %u (hart %lx)\n", cpuid, hart);
-	atomic_store_32(&__riscv_boot_ap[hart], 1);
+	/* Publish bootstack and the per-CPU state before waking the AP. */
+	atomic_store_rel_32(&__riscv_boot_ap[hart], 1);
 
 	/* Wait for the AP to switch to its boot stack. */
-	while (atomic_load_int(&aps_started) < naps + 1)
+	while (atomic_load_acq_int(&aps_started) < naps + 1)
 		cpu_spinwait();
 
 	CPU_SET(cpuid, &all_cpus);

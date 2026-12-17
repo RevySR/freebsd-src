@@ -369,7 +369,8 @@ ENTRY(mpentry)
 	lw	t1, 0(t0)
 	beqz	t1, 1b
 
-	/* Setup stack pointer */
+	/* Acquire the boot CPU's publication of the boot stack. */
+	fence	r, rw
 	lla	t0, bootstack
 	ld	sp, 0(t0)
 
