@@ -5,3 +5,4 @@ PV_STATS			opt_pmap.h
 
 # SoC Support
 SOC_ALLWINNER_D1		opt_soc.h
+THEAD_WRITE_ONCE		opt_global.h

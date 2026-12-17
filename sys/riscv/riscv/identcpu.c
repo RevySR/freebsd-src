@@ -95,6 +95,12 @@ static bool xtheadvector_present;
 static u_int thead_vlenb;
 bool thead_disable_vector;
 
+#ifdef THEAD_WRITE_ONCE
+int __read_frequently riscv_thead_write_once;
+SYSCTL_INT(_machdep, OID_AUTO, thead_write_once, CTLFLAG_RD,
+    &riscv_thead_write_once, 0, "Drain isolated stores on early T-Head cores");
+#endif
+
 SYSCTL_BOOL(_machdep, OID_AUTO, zfh, CTLFLAG_RD, &has_zfh, 0,
     "All harts advertise the Zfh extension");
 SYSCTL_BOOL(_machdep, OID_AUTO, xtheadvector_present, CTLFLAG_RD,
@@ -674,6 +680,9 @@ handle_thead_quirks(u_int cpu, struct cpu_desc *desc)
 		thead_disable_vector = true;
 		csr_clear(sstatus, THEAD_SSTATUS_VS);
 	}
+#ifdef THEAD_WRITE_ONCE
+	riscv_thead_write_once = 1;
+#endif
 	has_errata_thead_pbmt = true;
 	thead_setup_cache();
 }

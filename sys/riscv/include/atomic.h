@@ -35,6 +35,31 @@
 #ifndef	_MACHINE_ATOMIC_H_
 #define	_MACHINE_ATOMIC_H_
 
+/*
+ * Early T-Head cores can hold an isolated store in a merge buffer.
+ * Drain it after publishing a value, including a lock release.
+ */
+#if defined(_KERNEL) && defined(THEAD_WRITE_ONCE)
+extern int riscv_thead_write_once;
+
+static __inline void
+riscv_after_store(void)
+{
+
+	if (__predict_false(riscv_thead_write_once))
+		__asm __volatile("fence w, o" ::: "memory");
+	else
+		__asm __volatile("" ::: "memory");
+}
+
+#define	__atomic_store_raw(p, v)					\
+__extension__ ({							\
+	__typeof__(*(p) = (v)) __stored = (*(p) = (v));			\
+	riscv_after_store();						\
+	__stored;							\
+})
+#endif
+
 #include <sys/atomic_common.h>
 
 #define	fence()	__asm __volatile("fence" ::: "memory");
@@ -139,7 +164,7 @@ atomic_store_rel_16(volatile uint16_t *p, uint16_t val)
 
 	fence();
 
-	*p = val;
+	(void)__atomic_store_raw(p, val);
 }
 
 #define	atomic_cmpset_acq_short		atomic_cmpset_acq_16
@@ -332,7 +357,7 @@ atomic_store_rel_32(volatile uint32_t *p, uint32_t val)
 
 	fence();
 
-	*p = val;
+	(void)__atomic_store_raw(p, val);
 }
 
 #define	atomic_add_acq_int	atomic_add_acq_32
@@ -589,7 +614,7 @@ atomic_store_rel_64(volatile uint64_t *p, uint64_t val)
 
 	fence();
 
-	*p = val;
+	(void)__atomic_store_raw(p, val);
 }
 
 #define	atomic_add_acq_long		atomic_add_acq_64

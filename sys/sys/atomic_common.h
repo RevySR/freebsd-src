@@ -36,9 +36,14 @@
 
 #include <sys/types.h>
 
+/* Allow an architecture to supply a post-store erratum barrier. */
+#ifndef __atomic_store_raw
+#define	__atomic_store_raw(p, v)	(*(p) = (v))
+#endif
+
 #define	__atomic_load_bool_relaxed(p)	(*(const volatile _Bool *)(p))
 #define	__atomic_store_bool_relaxed(p, v)	\
-    (*(volatile _Bool *)(p) = (_Bool)(v))
+    __atomic_store_raw((volatile _Bool *)(p), (_Bool)(v))
 
 #define	__atomic_load_char_relaxed(p)	(*(const volatile u_char *)(p))
 #define	__atomic_load_short_relaxed(p)	(*(const volatile u_short *)(p))
@@ -50,21 +55,21 @@
 #define	__atomic_load_64_relaxed(p)	(*(const volatile uint64_t *)(p))
 
 #define	__atomic_store_char_relaxed(p, v)	\
-    (*(volatile u_char *)(p) = (u_char)(v))
+    __atomic_store_raw((volatile u_char *)(p), (u_char)(v))
 #define	__atomic_store_short_relaxed(p, v)	\
-    (*(volatile u_short *)(p) = (u_short)(v))
+    __atomic_store_raw((volatile u_short *)(p), (u_short)(v))
 #define	__atomic_store_int_relaxed(p, v)	\
-    (*(volatile u_int *)(p) = (u_int)(v))
+    __atomic_store_raw((volatile u_int *)(p), (u_int)(v))
 #define	__atomic_store_long_relaxed(p, v)	\
-    (*(volatile u_long *)(p) = (u_long)(v))
+    __atomic_store_raw((volatile u_long *)(p), (u_long)(v))
 #define	__atomic_store_8_relaxed(p, v)		\
-    (*(volatile uint8_t *)(p) = (uint8_t)(v))
+    __atomic_store_raw((volatile uint8_t *)(p), (uint8_t)(v))
 #define	__atomic_store_16_relaxed(p, v)		\
-    (*(volatile uint16_t *)(p) = (uint16_t)(v))
+    __atomic_store_raw((volatile uint16_t *)(p), (uint16_t)(v))
 #define	__atomic_store_32_relaxed(p, v)		\
-    (*(volatile uint32_t *)(p) = (uint32_t)(v))
+    __atomic_store_raw((volatile uint32_t *)(p), (uint32_t)(v))
 #define	__atomic_store_64_relaxed(p, v)		\
-    (*(volatile uint64_t *)(p) = (uint64_t)(v))
+    __atomic_store_raw((volatile uint64_t *)(p), (uint64_t)(v))
 
 /*
  * When _Generic is available, try to provide some type checking.
@@ -125,7 +130,8 @@
 #endif
 
 #define	atomic_load_ptr(p)	(*(const volatile __typeof(*p) *)(p))
-#define	atomic_store_ptr(p, v)	(*(volatile __typeof(*p) *)(p) = (v))
+#define	atomic_store_ptr(p, v)	\
+	__atomic_store_raw((volatile __typeof(*p) *)(p), (v))
 
 /*
  * Currently all architectures provide acquire and release fences on their own,

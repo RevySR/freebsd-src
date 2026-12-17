@@ -66,10 +66,17 @@
 
 #define	barrier()			__asm__ __volatile__("": : :"memory")
 
+#if defined(__riscv) && defined(_KERNEL) && defined(THEAD_WRITE_ONCE)
+#include <machine/atomic.h>
+#define	__lkpi_after_write_once()	riscv_after_store()
+#else
+#define	__lkpi_after_write_once()	barrier()
+#endif
+
 #define	WRITE_ONCE(x,v) do {		\
 	barrier();			\
 	(*(volatile __typeof(x) *)(uintptr_t)&(x)) = (v); \
-	barrier();			\
+	__lkpi_after_write_once();	\
 } while (0)
 
 #define	READ_ONCE(x) ({			\
