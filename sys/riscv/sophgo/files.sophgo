@@ -1,0 +1,14 @@
+riscv/sophgo/sg2042_msi.c	optional	sg2042_msi fdt
+riscv/sophgo/sg2042_pcie.c	optional	sg2042_pcie pci fdt
+riscv/sophgo/sg2044_pcie.c	optional	sg2044_pcie pci clk fdt
+riscv/sophgo/sg2044_efuse.c	optional	sg2044_efuse clk nvmem fdt
+riscv/sophgo/sg2042_reset.c	optional	sg2042_reset hwreset fdt
+riscv/sophgo/sg2042_clk.c	optional	sg2042_clk clk fdt
+riscv/sophgo/sg2042_pwm.c	optional	sg2042_pwm pwm fdt
+riscv/sophgo/sg2042_mcu.c	optional	sg2042_mcu iicbus pwm fdt fdt_thermal
+riscv/sophgo/sg2042_pinctrl.c	optional	sg2042_pinctrl fdt_pinctrl
+riscv/sophgo/sg2042_sdhci.c	optional	sdhci_sg2042 sdhci fdt
+riscv/sophgo/sg2042_spifmc.c	optional	sg2042_spifmc spibus fdt
+riscv/sophgo/sg2042_spi.c	optional	sg2042_spi spibus fdt
+riscv/sophgo/sg2042_eqos.c	optional	sg2042_eqos eqos fdt clk gpio hwreset
+riscv/sophgo/sg2042_stimer.c	optional	sg2042_stimer fdt

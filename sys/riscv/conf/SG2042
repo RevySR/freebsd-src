@@ -1,0 +1,3 @@
+# Compatibility configuration. SG2042 support is part of GENERIC.
+include		GENERIC
+ident		SG2042

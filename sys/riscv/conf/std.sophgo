@@ -1,0 +1,25 @@
+#
+# SOPHGO SG2042 and SG2044 support
+#
+
+options 	SG2042_STIMER
+options 	THEAD_WRITE_ONCE
+
+device		sg2042_clk
+device		sg2042_reset
+device		sg2042_pinctrl
+device		sg2042_msi
+device		sg2042_pcie
+device		sg2044_pcie
+device		sg2044_efuse
+device		dw_axi_dmac
+device		sg2042_eqos
+device		sdhci_sg2042
+device		sg2042_spifmc
+device		sg2042_spi
+device		pwm
+device		sg2042_pwm
+device		fdt_thermal
+device		sg2042_mcu
+
+files		"../sophgo/files.sophgo"

@@ -67,7 +67,7 @@ options 	SYSVSEM			# SYSV-style semaphores
 options 	_KPOSIX_PRIORITY_SCHEDULING # POSIX P1003_1B real-time extensions
 options 	PRINTF_BUFR_SIZE=128	# Prevent printf output being interspersed.
 options 	KBD_INSTALL_CDEV	# install a CDEV entry in /dev
-# options 	HWPMC_HOOKS		# Necessary kernel hooks for hwpmc(4)
+options 	HWPMC_HOOKS		# Necessary kernel hooks for hwpmc(4)
 options 	AUDIT			# Security event auditing
 options 	CAPABILITY_MODE		# Capsicum capability mode
 options 	CAPABILITIES		# Capsicum capabilities
@@ -79,6 +79,9 @@ options 	RACCT			# Resource accounting framework
 options 	RACCT_DEFAULT_TO_DISABLED # Set kern.racct.enable=0 by default
 options 	RCTL			# Resource limits
 options 	SMP
+options 	MAXCPU=128
+options 	NUMA
+options 	MAXMEMDOM=8
 options 	IOMMU
 
 # RISC-V SBI console
@@ -94,6 +97,12 @@ device		syscon
 device		syscon_power
 device		riscv_syscon
 
+# EFI runtime services and firmware tables
+options 	EFIRT
+device		efidev
+device		efirtc
+device		coreboot
+
 # CPU frequency control
 device		cpufreq
 
@@ -105,6 +114,7 @@ device		xlnx_pcib		# Xilinx PCIe Controller
 device		ahci
 device		scbus
 device		da
+device		ada
 
 # VirtIO support
 device		virtio			# Generic VirtIO bus (required)
@@ -133,9 +143,15 @@ device		hkbd			# Keyboard
 device		ukbd			# Keyboard
 device		umass			# Disks/Mass storage - Requires scbus and da
 
+# PCI audio
+device		sound
+device		snd_hda
+
 # HID support
 options 	HID_DEBUG	# enable debug msgs
 device		hid		# Generic HID support
+options 	EVDEV_SUPPORT
+device		evdev
 device		hidbus		# Generic HID Bus
 
 # Serial (COM) ports
@@ -149,10 +165,13 @@ device		vt_efifb
 device		kbdmux
 
 # RTC
+device		ds13rtc
 device		goldfish_rtc	# QEMU RTC
 
 # Ethernet drivers
 device		miibus		# MII bus support
+device		ure		# Realtek USB Ethernet
+device		rge		# Realtek RTL8125
 device		xae		# Xilinx AXI Ethernet MAC
 
 # DMA support
@@ -163,9 +182,11 @@ device		axidma		# Xilinx AXI DMA Controller
 device		gpio
 device  	gpiopower	# event handler for gpio-based powerdown
 device		fdt_pinctrl
+device		gpiokeys
 
 # SPI
 device		spibus
+device		mx25l
 device		spigen
 device		xilinx_spi	# Xilinx AXI SPI Controller
 
@@ -214,6 +235,8 @@ options 	FDT
 
 # I2C support
 device		iicbus		# Bus support, required for iicoc below.
+device		iic
+device		ig4_fdt		# DesignWare I2C
 device		iicoc		# OpenCores I2C controller support
 
 # random(4)
@@ -225,5 +248,6 @@ include		"std.allwinner"
 include		"std.cvitek"
 include		"std.eswin"
 include		"std.sifive"
+include		"std.sophgo"
 include		"std.spacemit"
 include		"std.starfive"
