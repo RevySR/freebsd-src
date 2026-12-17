@@ -7,10 +7,11 @@
 /*
  * coreboot(4) - FreeBSD driver for coreboot firmware tables
  *
- * Discovers the coreboot table by scanning low memory for the "LBIO"
- * signature, follows CB_TAG_FORWARD to the high-memory table, and
- * exposes firmware information through sysctl(9) and character devices.
+ * Discovers the coreboot table from firmware or a low memory signature
+ * and exposes information through sysctl(9) and character devices.
  */
+
+#include "opt_platform.h"
 
 #include <sys/systm.h>
 #include <sys/bus.h>
@@ -28,6 +29,10 @@
 #include <machine/resource.h>
 
 #include <dev/coreboot/coreboot.h>
+#if defined(__riscv) && defined(FDT)
+#include <dev/ofw/openfirm.h>
+#include <dev/ofw/ofw_bus_subr.h>
+#endif
 
 static struct coreboot_softc *coreboot_sc;
 
@@ -53,6 +58,7 @@ static int	coreboot_attach(device_t);
 static int	coreboot_detach(device_t);
 static int	coreboot_modevent(module_t, int, void *);
 
+#ifndef __riscv
 /*
  * Scan a physical memory region for the "LBIO" signature.
  * Returns the physical address of the header, or 0 if not found.
@@ -80,6 +86,8 @@ coreboot_scan_region(vm_paddr_t start, vm_paddr_t end)
 	}
 	return (0);
 }
+
+#endif
 
 /*
  * Validate length fields in the header before using them for mappings
@@ -1194,51 +1202,92 @@ coreboot_map_table(vm_paddr_t pa, void **vap, vm_size_t *sizep)
 	return (0);
 }
 
-/*
- * Identify: scan low memory for "LBIO" signature and register a child
- */
-static void
-coreboot_identify(driver_t *driver, device_t parent)
+#ifdef __riscv
+/* RISC-V firmware passes a direct pointer, without an x86 forwarding table. */
+static vm_paddr_t
+coreboot_find_table(void)
+{
+#ifdef FDT
+	phandle_t chosen, root, node;
+	pcell_t addr[2], reg[4], ac, sc;
+	vm_paddr_t pa, start;
+	vm_size_t len, size;
+	struct cb_header *hdr;
+	int error;
+
+	chosen = OF_finddevice("/chosen");
+	if (chosen <= 0 || OF_getencprop(chosen, "coreboot-table", addr,
+	    sizeof(addr)) != sizeof(addr))
+		return (0);
+	pa = ((uint64_t)addr[0] << 32) | addr[1];
+	if (pa == 0 || !PHYS_IN_DMAP(pa) || (pa & 3) != 0)
+		return (0);
+
+	/* Only inspect a table backed by a firmware reservation. */
+	root = OF_finddevice("/reserved-memory");
+	if (root <= 0 || OF_getencprop(root, "#address-cells", &ac,
+	    sizeof(ac)) != sizeof(ac) || ac != 2 ||
+	    OF_getencprop(root, "#size-cells", &sc, sizeof(sc)) !=
+	    sizeof(sc) || sc != 2)
+		return (0);
+	for (node = OF_child(root); node > 0; node = OF_peer(node)) {
+		if (!ofw_bus_node_status_okay(node) ||
+		    OF_getencprop(node, "reg", reg, sizeof(reg)) != sizeof(reg))
+			continue;
+		start = ((uint64_t)reg[0] << 32) | reg[1];
+		len = ((uint64_t)reg[2] << 32) | reg[3];
+		if (pa < start || pa - start >= len || start + len < start)
+			continue;
+		len = MIN(len - (pa - start), DMAP_MAX_PHYSADDR - pa);
+		if (len < sizeof(*hdr))
+			return (0);
+		hdr = pmap_mapbios(pa, sizeof(*hdr));
+		if (hdr == NULL)
+			return (0);
+		error = coreboot_sanitize_header(hdr, &size);
+		pmap_unmapbios(hdr, sizeof(*hdr));
+		if (error == 0 && size <= len)
+			return (pa);
+	}
+#endif
+	return (0);
+}
+#else
+static vm_paddr_t
+coreboot_find_table(void)
 {
 	vm_paddr_t low_addr, real_addr;
 	struct cb_header *hdr;
 	uint8_t *entry, *table_end;
 	struct cb_record *rec;
-	device_t child;
 	void *va;
 	vm_size_t map_size;
 	int error;
 
-	if (!device_is_alive(parent))
-		return;
-
-	if (device_find_child(parent, "coreboot", -1) != NULL)
-		return;
-
 	low_addr = coreboot_scan_region(CB_SCAN_LOW_START, CB_SCAN_LOW_END);
 	if (low_addr == 0)
-		return;
+		return (0);
 
 	va = pmap_mapbios(low_addr, sizeof(struct cb_header));
 	if (va == NULL)
-		return;
+		return (0);
 
 	/* Scan already verified the signature; re-read to get sizes. */
 	hdr = (struct cb_header *)va;
 	error = coreboot_sanitize_header(hdr, &map_size);
 	pmap_unmapbios(va, sizeof(struct cb_header));
 	if (error != 0)
-		return;
+		return (0);
 
 	va = pmap_mapbios(low_addr, map_size);
 	if (va == NULL)
-		return;
+		return (0);
 
 	hdr = (struct cb_header *)va;
 	if (coreboot_validate_header(hdr, map_size) != 0 ||
 	    coreboot_validate_table(hdr, map_size) != 0) {
 		pmap_unmapbios(va, map_size);
-		return;
+		return (0);
 	}
 
 	/* Look for CB_TAG_FORWARD to find the real table in high memory */
@@ -1267,6 +1316,25 @@ coreboot_identify(driver_t *driver, device_t parent)
 	}
 	pmap_unmapbios(va, map_size);
 
+	return (real_addr);
+}
+#endif
+
+static void
+coreboot_identify(driver_t *driver, device_t parent)
+{
+	vm_paddr_t real_addr;
+	device_t child;
+
+	if (!device_is_alive(parent))
+		return;
+
+	if (device_find_child(parent, "coreboot", -1) != NULL)
+		return;
+
+	real_addr = coreboot_find_table();
+	if (real_addr == 0)
+		return;
 	child = BUS_ADD_CHILD(parent, 5, "coreboot", DEVICE_UNIT_ANY);
 	if (child == NULL)
 		return;
