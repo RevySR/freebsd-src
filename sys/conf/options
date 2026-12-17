@@ -727,6 +727,7 @@ DEV_ISA			opt_isa.h
 # various 'device presence' options
 DEV_BPF			opt_bpf.h
 DEV_CARP		opt_carp.h
+DEV_CLK			opt_clk.h
 DEV_NETMAP		opt_global.h
 DEV_PCI			opt_pci.h
 DEV_PF			opt_pf.h

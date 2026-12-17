@@ -58,6 +58,12 @@
 #include <machine/cpu.h>
 #include <machine/intr.h>
 
+#ifdef INTRNG
+#include <sys/proc.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include "pic_if.h"
+#endif
+
 #include "gpio_if.h"
 #include "dwgpio_if.h"
 
@@ -103,7 +109,21 @@ static int dwgpio_pin_set(device_t, uint32_t, unsigned int);
 static int dwgpio_pin_get(device_t, uint32_t, unsigned int *);
 static int dwgpio_pin_toggle(device_t, uint32_t pin);
 
+#ifdef INTRNG
+struct dwgpio_irq {
+	struct intr_irqsrc	isrc;
+	uint32_t		bit;
+	uint32_t		mode;
+};
+#endif
+
 struct dwgpio_softc {
+#ifdef INTRNG
+	struct dwgpio_irq	irq[NR_GPIO_MAX];
+	struct resource		*irq_res;
+	struct mtx		irq_lock;
+	void			*ih;
+#endif
 	device_t		dev;
 	device_t		busdev;
 	device_t		parent;
@@ -113,6 +133,242 @@ struct dwgpio_softc {
 	phandle_t		node;
 	int			port;
 };
+
+#ifdef INTRNG
+static void
+dwgpio_mask(struct dwgpio_softc *sc, uint32_t bit, bool mask)
+{
+	uint32_t reg;
+
+	mtx_lock_spin(&sc->irq_lock);
+	reg = READ4(sc, GPIO_INTMASK);
+	WRITE4(sc, GPIO_INTMASK, mask ? reg | bit : reg & ~bit);
+	mtx_unlock_spin(&sc->irq_lock);
+}
+
+static void
+dwgpio_disable_intr(device_t dev, struct intr_irqsrc *isrc)
+{
+	struct dwgpio_irq *src = (struct dwgpio_irq *)isrc;
+
+	dwgpio_mask(device_get_softc(dev), src->bit, true);
+}
+
+static void
+dwgpio_enable_intr(device_t dev, struct intr_irqsrc *isrc)
+{
+	struct dwgpio_irq *src = (struct dwgpio_irq *)isrc;
+
+	dwgpio_mask(device_get_softc(dev), src->bit, false);
+}
+
+static int
+dwgpio_get_intr(struct dwgpio_softc *sc, struct intr_map_data *data,
+    struct dwgpio_irq **src, uint32_t *mode)
+{
+	struct intr_map_data_gpio *gpio;
+	struct intr_map_data_fdt *fdt;
+	u_int pin;
+
+	switch (data->type) {
+	case INTR_MAP_DATA_GPIO:
+		gpio = (struct intr_map_data_gpio *)data;
+		pin = gpio->gpio_pin_num;
+		*mode = gpio->gpio_intr_mode;
+		break;
+	case INTR_MAP_DATA_FDT:
+		fdt = (struct intr_map_data_fdt *)data;
+		if (fdt->ncells != 2)
+			return (EINVAL);
+		pin = fdt->cells[0];
+		switch (fdt->cells[1]) {
+		case IRQ_TYPE_EDGE_RISING:
+			*mode = GPIO_INTR_EDGE_RISING;
+			break;
+		case IRQ_TYPE_EDGE_FALLING:
+			*mode = GPIO_INTR_EDGE_FALLING;
+			break;
+		case IRQ_TYPE_EDGE_BOTH:
+			*mode = GPIO_INTR_EDGE_BOTH;
+			break;
+		case IRQ_TYPE_LEVEL_HIGH:
+			*mode = GPIO_INTR_LEVEL_HIGH;
+			break;
+		case IRQ_TYPE_LEVEL_LOW:
+			*mode = GPIO_INTR_LEVEL_LOW;
+			break;
+		default:
+			return (EINVAL);
+		}
+		break;
+	default:
+		return (ENOTSUP);
+	}
+	if (pin >= sc->gpio_npins)
+		return (EINVAL);
+	*src = &sc->irq[pin];
+	return (0);
+}
+
+static int
+dwgpio_map_intr(device_t dev, struct intr_map_data *data,
+    struct intr_irqsrc **isrc)
+{
+	struct dwgpio_irq *src;
+	uint32_t mode;
+	int error;
+
+	error = dwgpio_get_intr(device_get_softc(dev), data, &src, &mode);
+	if (error == 0)
+		*isrc = &src->isrc;
+	return (error);
+}
+
+static int
+dwgpio_setup_intr(device_t dev, struct intr_irqsrc *isrc, struct resource *res,
+    struct intr_map_data *data)
+{
+	struct dwgpio_softc *sc = device_get_softc(dev);
+	struct dwgpio_irq *src;
+	uint32_t mode, bit, type, pol;
+	int error;
+
+	error = dwgpio_get_intr(sc, data, &src, &mode);
+	if (error != 0)
+		return (error);
+	if (isrc != &src->isrc)
+		return (EINVAL);
+	if (isrc->isrc_handlers != 0)
+		return (src->mode == mode ? 0 : EBUSY);
+	bit = src->bit;
+	mtx_lock_spin(&sc->irq_lock);
+	type = READ4(sc, GPIO_INTTYPE_LEVEL) & ~bit;
+	pol = READ4(sc, GPIO_INT_POLARITY) & ~bit;
+	switch (mode) {
+	case GPIO_INTR_EDGE_BOTH:
+		type |= bit;
+		pol |= ~READ4(sc, GPIO_EXT_PORT(0)) & bit;
+		break;
+	case GPIO_INTR_EDGE_RISING:
+		type |= bit;
+		pol |= bit;
+		break;
+	case GPIO_INTR_EDGE_FALLING:
+		type |= bit;
+		break;
+	case GPIO_INTR_LEVEL_HIGH:
+		pol |= bit;
+		break;
+	case GPIO_INTR_LEVEL_LOW:
+		break;
+	default:
+		mtx_unlock_spin(&sc->irq_lock);
+		return (EINVAL);
+	}
+	src->mode = mode;
+	WRITE4(sc, GPIO_INTTYPE_LEVEL, type);
+	WRITE4(sc, GPIO_INT_POLARITY, pol);
+	WRITE4(sc, GPIO_PORTA_EOI, bit);
+	WRITE4(sc, GPIO_INTEN, READ4(sc, GPIO_INTEN) | bit);
+	mtx_unlock_spin(&sc->irq_lock);
+	return (0);
+}
+
+static int
+dwgpio_teardown_intr(device_t dev, struct intr_irqsrc *isrc,
+    struct resource *res, struct intr_map_data *data)
+{
+	struct dwgpio_softc *sc = device_get_softc(dev);
+	struct dwgpio_irq *src = (struct dwgpio_irq *)isrc;
+
+	if (isrc->isrc_handlers == 0) {
+		mtx_lock_spin(&sc->irq_lock);
+		WRITE4(sc, GPIO_INTEN, READ4(sc, GPIO_INTEN) & ~src->bit);
+		WRITE4(sc, GPIO_PORTA_EOI, src->bit);
+		src->mode = 0;
+		mtx_unlock_spin(&sc->irq_lock);
+	}
+	return (0);
+}
+
+static void
+dwgpio_post_filter(device_t dev, struct intr_irqsrc *isrc)
+{
+	/* Edge sources were acknowledged in the parent filter. */
+}
+
+static int
+dwgpio_intr(void *arg)
+{
+	struct dwgpio_softc *sc = arg;
+	struct dwgpio_irq *src;
+	uint32_t pending, pol;
+	u_int pin;
+
+	pending = READ4(sc, GPIO_INTSTATUS);
+	while (pending != 0) {
+		pin = ffs(pending) - 1;
+		pending &= ~(1U << pin);
+		if (pin >= sc->gpio_npins)
+			continue;
+		src = &sc->irq[pin];
+		mtx_lock_spin(&sc->irq_lock);
+		if (src->mode & GPIO_INTR_EDGE_MASK)
+			WRITE4(sc, GPIO_PORTA_EOI, src->bit);
+		if (src->mode == GPIO_INTR_EDGE_BOTH) {
+			/* Arm the edge opposite to the current pin level. */
+			pol = READ4(sc, GPIO_INT_POLARITY) & ~src->bit;
+			pol |= ~READ4(sc, GPIO_EXT_PORT(0)) & src->bit;
+			WRITE4(sc, GPIO_INT_POLARITY, pol);
+		}
+		mtx_unlock_spin(&sc->irq_lock);
+		if (intr_isrc_dispatch(&src->isrc, curthread->td_intr_frame))
+			dwgpio_mask(sc, src->bit, true);
+	}
+	return (FILTER_HANDLED);
+}
+
+static int
+dwgpio_pic_attach(struct dwgpio_softc *sc)
+{
+	device_t dev = sc->dev;
+	int error, i, rid = 0;
+
+	sc->irq_res = bus_alloc_resource_any(dev, SYS_RES_IRQ, &rid, RF_ACTIVE);
+	if (sc->irq_res == NULL)
+		return (ENXIO);
+	mtx_init(&sc->irq_lock, "dwgpio irq", NULL, MTX_SPIN);
+	WRITE4(sc, GPIO_INTMASK, UINT32_MAX);
+	WRITE4(sc, GPIO_INTEN, 0);
+	WRITE4(sc, GPIO_PORTA_EOI, UINT32_MAX);
+	for (i = 0; i < sc->gpio_npins; i++) {
+		sc->irq[i].bit = 1U << i;
+		error = intr_isrc_register(&sc->irq[i].isrc, dev, 0, "%s,%d",
+		    device_get_nameunit(dev), i);
+		if (error != 0)
+			goto fail;
+	}
+	error = bus_setup_intr(dev, sc->irq_res, INTR_TYPE_MISC | INTR_MPSAFE,
+	    dwgpio_intr, NULL, sc, &sc->ih);
+	if (error != 0)
+		goto fail;
+	if (intr_pic_register(dev, OF_xref_from_node(sc->node)) == NULL) {
+		bus_teardown_intr(dev, sc->irq_res, sc->ih);
+		error = ENXIO;
+		goto fail;
+	}
+	for (i = 0; i < sc->gpio_npins; i++)
+		sc->gpio_pins[i].gp_caps |= GPIO_INTR_EDGE_MASK |
+		    GPIO_INTR_LEVEL_HIGH | GPIO_INTR_LEVEL_LOW;
+	return (0);
+fail:
+	while (i > 0)
+		intr_isrc_deregister(&sc->irq[--i].isrc);
+	mtx_destroy(&sc->irq_lock);
+	bus_release_resource(dev, SYS_RES_IRQ, rid, sc->irq_res);
+	return (error);
+}
+#endif
 
 static int
 dwgpio_probe(device_t dev)
@@ -141,14 +397,15 @@ dwgpio_attach(device_t dev)
 	sc->parent = device_get_parent(dev);
 	sc->node = ofw_bus_get_node(dev);
 	sc->dev = dev;
-	mtx_init(&sc->sc_mtx, device_get_nameunit(dev), NULL, MTX_DEF);
-
-	if ((OF_getencprop(sc->node, "reg", &sc->port, sizeof(sc->port))) <= 0)
+	if (OF_getencprop(sc->node, "reg", &sc->port, sizeof(sc->port)) !=
+	    sizeof(sc->port))
 		return (ENXIO);
 
-	printf("port %d\n", sc->port);
+	if (sc->port < 0 || sc->port > 3)
+		return (EINVAL);
 
-	version =  READ4(sc, GPIO_VER_ID_CODE);
+	mtx_init(&sc->sc_mtx, device_get_nameunit(dev), NULL, MTX_DEF);
+	version = READ4(sc, GPIO_VER_ID_CODE);
 	if (boothowto & RB_VERBOSE)
 		device_printf(sc->dev, "Version = 0x%08x\n", version);
 
@@ -162,7 +419,7 @@ dwgpio_attach(device_t dev)
 		sc->gpio_pins[i].gp_pin = i;
 		sc->gpio_pins[i].gp_caps = DEFAULT_CAPS;
 		sc->gpio_pins[i].gp_flags =
-		    (READ4(sc, GPIO_SWPORT_DDR(sc->port)) & (1 << i)) ?
+		    (READ4(sc, GPIO_SWPORT_DDR(sc->port)) & (1U << i)) ?
 		    GPIO_PIN_OUTPUT: GPIO_PIN_INPUT;
 		snprintf(sc->gpio_pins[i].gp_name, GPIOMAXNAME,
 		    "dwgpio%d.%d", device_get_unit(dev), i);
@@ -172,6 +429,15 @@ dwgpio_attach(device_t dev)
 		mtx_destroy(&sc->sc_mtx);
 		return (ENXIO);
 	}
+
+#ifdef INTRNG
+	/* A registered PIC cannot be removed on attach failure. */
+	if (sc->port == 0 && OF_hasprop(sc->node, "interrupt-controller") &&
+	    (OF_hasprop(sc->node, "interrupts") ||
+	    OF_hasprop(sc->node, "interrupts-extended")) &&
+	    dwgpio_pic_attach(sc) != 0)
+		device_printf(dev, "could not attach interrupt controller\n");
+#endif
 
 	bus_attach_children(dev);
 	return (0);
@@ -281,7 +547,7 @@ dwgpio_pin_get(device_t dev, uint32_t pin, unsigned int *val)
 		return (EINVAL);
 
 	GPIO_LOCK(sc);
-	*val = (READ4(sc, GPIO_EXT_PORT(sc->port)) & (1 << i)) ? 1 : 0;
+	*val = (READ4(sc, GPIO_EXT_PORT(sc->port)) & (1U << i)) ? 1 : 0;
 	GPIO_UNLOCK(sc);
 
 	return (0);
@@ -305,10 +571,10 @@ dwgpio_pin_toggle(device_t dev, uint32_t pin)
 
 	GPIO_LOCK(sc);
 	reg = READ4(sc, GPIO_SWPORT_DR(sc->port));
-	if (reg & (1 << i))
-		reg &= ~(1 << i);
+	if (reg & (1U << i))
+		reg &= ~(1U << i);
 	else
-		reg |= (1 << i);
+		reg |= (1U << i);
 	WRITE4(sc, GPIO_SWPORT_DR(sc->port), reg);
 	GPIO_UNLOCK(sc);
 
@@ -333,10 +599,10 @@ dwgpio_pin_configure(struct dwgpio_softc *sc,
 		pin->gp_flags &= ~(GPIO_PIN_INPUT|GPIO_PIN_OUTPUT);
 		if (flags & GPIO_PIN_OUTPUT) {
 			pin->gp_flags |= GPIO_PIN_OUTPUT;
-			reg |= (1 << pin->gp_pin);
+			reg |= (1U << pin->gp_pin);
 		} else {
 			pin->gp_flags |= GPIO_PIN_INPUT;
-			reg &= ~(1 << pin->gp_pin);
+			reg &= ~(1U << pin->gp_pin);
 		}
 	}
 
@@ -385,9 +651,9 @@ dwgpio_pin_set(device_t dev, uint32_t pin, unsigned int value)
 	GPIO_LOCK(sc);
 	reg = READ4(sc, GPIO_SWPORT_DR(sc->port));
 	if (value)
-		reg |= (1 << i);
+		reg |= (1U << i);
 	else
-		reg &= ~(1 << i);
+		reg &= ~(1U << i);
 	WRITE4(sc, GPIO_SWPORT_DR(sc->port), reg);
 	GPIO_UNLOCK(sc);
 
@@ -395,8 +661,20 @@ dwgpio_pin_set(device_t dev, uint32_t pin, unsigned int value)
 }
 
 static device_method_t dwgpio_methods[] = {
+#ifdef INTRNG
+	DEVMETHOD(pic_map_intr,		dwgpio_map_intr),
+	DEVMETHOD(pic_setup_intr,	dwgpio_setup_intr),
+	DEVMETHOD(pic_teardown_intr,	dwgpio_teardown_intr),
+	DEVMETHOD(pic_enable_intr,	dwgpio_enable_intr),
+	DEVMETHOD(pic_disable_intr,	dwgpio_disable_intr),
+	DEVMETHOD(pic_pre_ithread,	dwgpio_disable_intr),
+	DEVMETHOD(pic_post_ithread,	dwgpio_enable_intr),
+	DEVMETHOD(pic_post_filter,	dwgpio_post_filter),
+#endif
 	DEVMETHOD(device_probe,		dwgpio_probe),
 	DEVMETHOD(device_attach,	dwgpio_attach),
+	DEVMETHOD(bus_setup_intr,	bus_generic_setup_intr),
+	DEVMETHOD(bus_teardown_intr,	bus_generic_teardown_intr),
 
 	/* GPIO protocol */
 	DEVMETHOD(gpio_get_bus,		dwgpio_get_bus),
@@ -417,4 +695,6 @@ static driver_t dwgpio_driver = {
 	sizeof(struct dwgpio_softc),
 };
 
-DRIVER_MODULE(dwgpio, dwgpiobus, dwgpio_driver, 0, 0);
+/* Make reset GPIOs available before consumers attach on simplebus. */
+EARLY_DRIVER_MODULE(dwgpio, dwgpiobus, dwgpio_driver, 0, 0,
+    BUS_PASS_SUPPORTDEV + BUS_PASS_ORDER_EARLY);

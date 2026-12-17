@@ -115,6 +115,7 @@ static struct gpiokeys_codemap_entry gpiokeys_codes_map[] = {
 	{ KEY_SYSRQ,		92},
 	{ KEY_RIGHTALT,		93},
 
+	{ KEY_POWER,		GPIOKEY_E0(94)},
 	{ KEY_HOME,		GPIOKEY_E0(71)},
 	{ KEY_UP,		GPIOKEY_E0(72)},
 	{ KEY_PAGEUP,		GPIOKEY_E0(73)},

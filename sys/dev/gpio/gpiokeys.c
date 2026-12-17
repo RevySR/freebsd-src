@@ -1053,4 +1053,5 @@ static driver_t gpiokeys_driver = {
 };
 
 DRIVER_MODULE(gpiokeys, simplebus, gpiokeys_driver, gpiokeys_driver_load, NULL);
+DRIVER_MODULE(gpiokeys, ofwbus, gpiokeys_driver, NULL, NULL);
 MODULE_VERSION(gpiokeys, 1);

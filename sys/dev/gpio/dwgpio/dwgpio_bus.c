@@ -30,6 +30,8 @@
  * SUCH DAMAGE.
  */
 
+#include "opt_clk.h"
+
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/bus.h>
@@ -39,6 +41,9 @@
 
 #include <machine/bus.h>
 
+#ifdef DEV_CLK
+#include <dev/clk/clk.h>
+#endif
 #include <dev/fdt/simplebus.h>
 #include <dev/fdt/fdt_common.h>
 #include <dev/ofw/ofw_bus_subr.h>
@@ -48,6 +53,9 @@
 struct dwgpiobus_softc {
 	device_t		dev;
 	struct resource		*res[1];
+#ifdef DEV_CLK
+	clk_t			clocks[2];
+#endif
 };
 
 static struct resource_spec dwgpio_spec[] = {
@@ -70,11 +78,28 @@ dwgpiobus_probe(device_t dev)
 	return (BUS_PROBE_DEFAULT);
 }
 
+static void
+dwgpiobus_release(struct dwgpiobus_softc *sc)
+{
+#ifdef DEV_CLK
+	int i;
+
+	for (i = nitems(sc->clocks) - 1; i >= 0; i--)
+		if (sc->clocks[i] != NULL)
+			clk_release(sc->clocks[i]);
+#endif
+	bus_release_resources(sc->dev, dwgpio_spec, sc->res);
+}
+
 static int
 dwgpiobus_attach(device_t dev)
 {
 	struct dwgpiobus_softc *sc;
 	phandle_t node;
+#ifdef DEV_CLK
+	static const char *const names[] = { "bus", "db" };
+	int i, index;
+#endif
 	int rv;
 
 	sc = device_get_softc(dev);
@@ -89,22 +114,39 @@ dwgpiobus_attach(device_t dev)
 		return (ENXIO);
 	}
 
+#ifdef DEV_CLK
+	/* Older bindings do not specify either clock. */
+	for (i = 0; i < nitems(names); i++) {
+		if (ofw_bus_find_string_index(node, "clock-names", names[i],
+		    &index) != 0)
+			continue;
+		rv = clk_get_by_ofw_index(dev, node, index, &sc->clocks[i]);
+		if (rv == 0)
+			rv = clk_enable(sc->clocks[i]);
+		if (rv != 0)
+			goto fail;
+	}
+#endif
 	rv = simplebus_attach_impl(dev, SB_FLAG_NO_RANGES, node);
 	if (rv != 0)
-		return (rv);
+		goto fail;
 
 	bus_attach_children(dev);
 	return (0);
+fail:
+	dwgpiobus_release(sc);
+	return (rv);
 }
 
 static int
 dwgpiobus_detach(device_t dev)
 {
-	struct dwgpiobus_softc *sc;
+	int rv;
 
-	sc = device_get_softc(dev);
-
-	bus_release_resources(dev, dwgpio_spec, sc->res);
+	rv = simplebus_detach(dev);
+	if (rv != 0)
+		return (rv);
+	dwgpiobus_release(device_get_softc(dev));
 
 	return (0);
 }
