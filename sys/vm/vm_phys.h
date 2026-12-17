@@ -97,7 +97,7 @@ vm_phys_domain(vm_paddr_t pa __numa_used)
 		return (0);
 	for (i = 0; mem_affinity[i].end != 0; i++)
 		if (mem_affinity[i].start <= pa &&
-		    mem_affinity[i].end >= pa)
+		    mem_affinity[i].end > pa)
 			return (mem_affinity[i].domain);
 	return (-1);
 #else

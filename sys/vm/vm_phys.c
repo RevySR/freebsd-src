@@ -260,7 +260,7 @@ vm_phys_domain_match(int prefer __numa_used, vm_paddr_t low __numa_used,
 	 */
 	for (i = 0; mem_affinity[i].end != 0; i++)
 		if (mem_affinity[i].start <= high &&
-		    mem_affinity[i].end >= low)
+		    mem_affinity[i].end > low)
 			DOMAINSET_SET(mem_affinity[i].domain, &mask);
 	if (prefer != -1 && DOMAINSET_ISSET(prefer, &mask))
 		return (prefer);
