@@ -90,6 +90,10 @@ bool has_svinval;
 bool has_zicbom;
 bool has_zicboz;
 bool has_zicbop;
+static bool has_zfh;
+
+SYSCTL_BOOL(_machdep, OID_AUTO, zfh, CTLFLAG_RD, &has_zfh, 0,
+    "All harts advertise the Zfh extension");
 
 static char isa_extensions[PAGE_SIZE];
 
@@ -108,6 +112,7 @@ struct cpu_desc {
 #define	 Z_ZICBOM	(1 << 0)
 #define	 Z_ZICBOZ	(1 << 1)
 #define	 Z_ZICBOP	(1 << 2)
+#define	 Z_ZFH		(1 << 3)
 	int		cbom_block_size;
 	int		cboz_block_size;
 };
@@ -230,7 +235,9 @@ parse_multi_ext(struct cpu_desc *desc, const char *isa, int idx, int len)
 			desc->smode_extensions |= SV_SSCOFPMF;
 		break;
 	case 'z':
-		if (isa_ext_match(ext, left, "zicbom"))
+		if (isa_ext_match(ext, left, "zfh"))
+			desc->z_extensions |= Z_ZFH;
+		else if (isa_ext_match(ext, left, "zicbom"))
 			desc->z_extensions |= Z_ZICBOM;
 		else if (isa_ext_match(ext, left, "zicboz"))
 			desc->z_extensions |= Z_ZICBOZ;
@@ -554,6 +561,7 @@ update_global_capabilities(u_int cpu, struct cpu_desc *desc)
 	UPDATE_CAP(has_svinval, (desc->smode_extensions & SV_SVINVAL) != 0);
 
 	/* Z extension support. */
+	UPDATE_CAP(has_zfh, (desc->z_extensions & Z_ZFH) != 0);
 	UPDATE_CAP(has_zicbom, (desc->z_extensions & Z_ZICBOM) != 0);
 	UPDATE_CAP(has_zicboz, (desc->z_extensions & Z_ZICBOZ) != 0);
 	UPDATE_CAP(has_zicbop, (desc->z_extensions & Z_ZICBOP) != 0);
