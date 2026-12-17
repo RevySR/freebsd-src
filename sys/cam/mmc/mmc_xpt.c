@@ -174,6 +174,7 @@ typedef struct {
 	probe_action	action;
 	int             restart;
 	uint32_t	host_ocr;
+	uint32_t	host_caps;
 	uint32_t	flags;
 #define PROBE_FLAG_ACMD_SENT	0x1 /* CMD55 is sent, card expects ACMD */
 #define PROBE_FLAG_HOST_CAN_DO_18V   0x2 /* Host can do 1.8V signaling */
@@ -628,8 +629,7 @@ mmcprobe_start(struct cam_periph *periph, union ccb *start_ccb)
 
 	case PROBE_RESET_BUS:
 	{
-		uint32_t host_caps = cts->host_caps;
-		if (host_caps & MMC_CAP_SIGNALING_180)
+		if (softc->host_caps & MMC_CAP_SIGNALING_180)
 			softc->flags |= PROBE_FLAG_HOST_CAN_DO_18V;
 		uint32_t hv = mmc_highest_voltage(softc->host_ocr);
 		CAM_DEBUG(start_ccb->ccb_h.path, CAM_DEBUG_PROBE, ("resetting the bus\n"));
@@ -800,6 +800,21 @@ static void mmcprobe_cleanup(struct cam_periph *periph)
 	free(periph->softc, M_CAMXPT);
 }
 
+static probe_action
+mmcprobe_allowed(probe_action action, uint32_t caps)
+{
+
+	if (action == PROBE_SEND_IF_COND && (caps & MMC_CAP_NO_SD))
+		action = PROBE_SDIO_RESET;
+	if (action == PROBE_SDIO_RESET && (caps & MMC_CAP_NO_SDIO))
+		action = PROBE_SEND_APP_OP_COND;
+	if (action == PROBE_SEND_APP_OP_COND && (caps & MMC_CAP_NO_SD))
+		action = PROBE_MMC_INIT;
+	if (action == PROBE_MMC_INIT && (caps & MMC_CAP_NO_MMC))
+		action = PROBE_INVALID;
+	return (action);
+}
+
 static void
 mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
 {
@@ -835,6 +850,7 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
 		struct ccb_trans_settings_mmc *cts;
 		cts = &done_ccb->cts.proto_specific.mmc;
 		softc->host_ocr = cts->host_ocr;
+		softc->host_caps = cts->host_caps;
 		CAM_DEBUG(done_ccb->ccb_h.path, CAM_DEBUG_PROBE, ("done with PROBE_GET_HOST_OCR (Got OCR=%x\n", softc->host_ocr));
 		PROBE_SET_ACTION(softc, PROBE_RESET_BUS);
 		break;
@@ -911,7 +927,7 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
 			CAM_DEBUG(done_ccb->ccb_h.path, CAM_DEBUG_PROBE,
 				  ("SD 2.0 interface conditions: OK\n"));
 		}
-                PROBE_SET_ACTION(softc, PROBE_SDIO_RESET);
+		PROBE_SET_ACTION(softc, PROBE_SDIO_RESET);
 		break;
 	}
 	case PROBE_SDIO_RESET:
@@ -966,7 +982,8 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
 		CAM_DEBUG(done_ccb->ccb_h.path, CAM_DEBUG_PROBE,
 		    ("SDIO OCR: %08x\n", mmcp->io_ocr));
 
-		if (ioifcond & R4_IO_MEM_PRESENT) {
+		if ((ioifcond & R4_IO_MEM_PRESENT) &&
+		    (softc->host_caps & MMC_CAP_NO_SD) == 0) {
 			/* Combo card -- proceed to memory initialization */
 			PROBE_SET_ACTION(softc, PROBE_SEND_APP_OP_COND);
 		} else {
@@ -1183,6 +1200,7 @@ mmcprobe_done(struct cam_periph *periph, union ccb *done_ccb)
 		panic("default: case in mmc_probe_done()");
 	}
 
+	softc->action = mmcprobe_allowed(softc->action, softc->host_caps);
 	if (softc->action == PROBE_INVALID &&
 	  (path->device->flags & CAM_DEV_UNCONFIGURED) == 0) {
 		xpt_async(AC_LOST_DEVICE, path, NULL);

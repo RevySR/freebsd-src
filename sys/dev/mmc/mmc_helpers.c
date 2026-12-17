@@ -115,12 +115,18 @@ mmc_parse(device_t dev, struct mmc_helper *helper, struct mmc_host *host)
 		helper->props |= MMC_PROP_WP_INVERTED;
 	if (device_has_property(dev, "cd-inverted"))
 		helper->props |= MMC_PROP_CD_INVERTED;
-	if (device_has_property(dev, "no-sdio"))
+	if (device_has_property(dev, "no-sdio")) {
 		helper->props |= MMC_PROP_NO_SDIO;
-	if (device_has_property(dev, "no-sd"))
+		host->caps |= MMC_CAP_NO_SDIO;
+	}
+	if (device_has_property(dev, "no-sd")) {
 		helper->props |= MMC_PROP_NO_SD;
-	if (device_has_property(dev, "no-mmc"))
+		host->caps |= MMC_CAP_NO_SD;
+	}
+	if (device_has_property(dev, "no-mmc")) {
 		helper->props |= MMC_PROP_NO_MMC;
+		host->caps |= MMC_CAP_NO_MMC;
+	}
 
 	if (!(helper->props & MMC_PROP_NO_SD))
 		mmc_parse_sd_speed(dev, host);

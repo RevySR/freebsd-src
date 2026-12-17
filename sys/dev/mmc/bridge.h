@@ -177,6 +177,9 @@ struct mmc_host {
 #define	MMC_CAP_DRIVER_TYPE_A	(1 << 21) /* Can do Driver Type A */
 #define	MMC_CAP_DRIVER_TYPE_C	(1 << 22) /* Can do Driver Type C */
 #define	MMC_CAP_DRIVER_TYPE_D	(1 << 23) /* Can do Driver Type D */
+#define	MMC_CAP_NO_SDIO		(1 << 24) /* Skip SDIO discovery */
+#define	MMC_CAP_NO_SD		(1 << 25) /* Skip SD memory discovery */
+#define	MMC_CAP_NO_MMC		(1 << 26) /* Skip MMC discovery */
 	enum mmc_card_mode mode;
 	struct mmc_ios ios;	/* Current state of the host */
 };

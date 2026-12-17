@@ -2034,44 +2034,41 @@ mmc_delete_cards(struct mmc_softc *sc, bool final)
 static void
 mmc_go_discovery(struct mmc_softc *sc)
 {
-	uint32_t ocr;
+	uint32_t caps, ocr;
 	device_t dev;
 	int err;
 
 	dev = sc->dev;
 	if (mmcbr_get_power_mode(dev) != power_on) {
-		/*
-		 * First, try SD modes
-		 */
+		caps = mmcbr_get_caps(dev);
 		sc->squelched++; /* Errors are expected, squelch reporting. */
-		mmcbr_set_mode(dev, mode_sd);
+		mmcbr_set_mode(dev, (caps & MMC_CAP_NO_SD) ? mode_mmc : mode_sd);
 		mmc_power_up(sc);
 		mmcbr_set_bus_mode(dev, pushpull);
 		if (bootverbose || mmc_debug)
 			device_printf(sc->dev, "Probing bus\n");
 		mmc_idle_cards(sc);
-		err = mmc_send_if_cond(sc, 1);
-		if ((bootverbose || mmc_debug) && err == 0)
-			device_printf(sc->dev,
-			    "SD 2.0 interface conditions: OK\n");
-		if (mmc_send_app_op_cond(sc, 0, &ocr) != MMC_ERR_NONE) {
+		ocr = 0;
+		err = MMC_ERR_FAILED;
+		if ((caps & MMC_CAP_NO_SD) == 0) {
+			err = mmc_send_if_cond(sc, 1);
+			if ((bootverbose || mmc_debug) && err == 0)
+				device_printf(dev,
+				    "SD 2.0 interface conditions: OK\n");
+			err = mmc_send_app_op_cond(sc, 0, &ocr);
 			if (bootverbose || mmc_debug)
-				device_printf(sc->dev, "SD probe: failed\n");
-			/*
-			 * Failed, try MMC
-			 */
+				device_printf(dev, "SD probe: %s (OCR: 0x%08x)\n",
+				    err == MMC_ERR_NONE ? "OK" : "failed", ocr);
+		}
+		if (err != MMC_ERR_NONE && (caps & MMC_CAP_NO_MMC) == 0) {
 			mmcbr_set_mode(dev, mode_mmc);
-			if (mmc_send_op_cond(sc, 0, &ocr) != MMC_ERR_NONE) {
-				if (bootverbose || mmc_debug)
-					device_printf(sc->dev,
-					    "MMC probe: failed\n");
-				ocr = 0; /* Failed both, powerdown. */
-			} else if (bootverbose || mmc_debug)
-				device_printf(sc->dev,
-				    "MMC probe: OK (OCR: 0x%08x)\n", ocr);
-		} else if (bootverbose || mmc_debug)
-			device_printf(sc->dev, "SD probe: OK (OCR: 0x%08x)\n",
-			    ocr);
+			err = mmc_send_op_cond(sc, 0, &ocr);
+			if (bootverbose || mmc_debug)
+				device_printf(dev, "MMC probe: %s (OCR: 0x%08x)\n",
+				    err == MMC_ERR_NONE ? "OK" : "failed", ocr);
+		}
+		if (err != MMC_ERR_NONE)
+			ocr = 0;
 		sc->squelched--;
 
 		mmcbr_set_ocr(dev, mmc_select_vdd(sc, ocr));
