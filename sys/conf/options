@@ -729,6 +729,7 @@ DEV_BPF			opt_bpf.h
 DEV_CARP		opt_carp.h
 DEV_CLK			opt_clk.h
 DEV_NETMAP		opt_global.h
+DEV_NVMEM		opt_nvmem.h
 DEV_PCI			opt_pci.h
 DEV_PF			opt_pf.h
 DEV_PFLOG		opt_pf.h

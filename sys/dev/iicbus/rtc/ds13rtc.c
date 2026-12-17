@@ -43,10 +43,11 @@
  * - DS1375 = Like 1308 but only 16 bytes ram.
  * - DS1388 = Rtc, watchdog timer, 512 bytes eeprom (not sram).
  *
- * This driver supports only basic timekeeping functions.  It provides no access
- * to or control over any other functionality provided by the chips.
+ * All supported devices provide timekeeping. The DS1307 also exposes its
+ * 56 bytes of battery-backed RAM.
  */
 
+#include "opt_nvmem.h"
 #include "opt_platform.h"
 
 #include <sys/param.h>
@@ -57,6 +58,8 @@
 #include <sys/kernel.h>
 #include <sys/libkern.h>
 #include <sys/module.h>
+#include <sys/priv.h>
+#include <sys/sysctl.h>
 
 #include <dev/iicbus/iicbus.h>
 #include <dev/iicbus/iiconf.h>
@@ -68,6 +71,9 @@
 
 #include "clock_if.h"
 #include "iicbus_if.h"
+#ifdef DEV_NVMEM
+#include "nvmem_if.h"
+#endif
 
 /*
  * I2C address 1101 000x
@@ -81,6 +87,8 @@
 #define	DS13xx_R_NONE		0xff	/* Placeholder */
 
 #define	DS130x_R_CONTROL	0x07
+#define	DS1307_RAM_START	0x08
+#define	DS1307_RAM_SIZE		56
 #define	DS133x_R_CONTROL	0x0e
 #define	DS1340_R_CONTROL	0x07
 #define	DS1341_R_CONTROL	0x0e
@@ -314,8 +322,8 @@ ds13rtc_start(void *arg)
 		return;
 	}
 	if (statreg & DS13xx_B_STATUS_OSF) {
-		device_printf(sc->dev, 
-		    "WARNING: RTC battery failed; time is invalid\n");
+		device_printf(sc->dev,
+		    "WARNING: RTC oscillator stopped, time is invalid\n");
 	}
 
 	/*
@@ -521,6 +529,56 @@ ds13rtc_probe(device_t dev)
 }
 
 static int
+ds1307_ram_read(device_t dev, uint32_t off, uint32_t size, uint8_t *buf)
+{
+	struct ds13rtc_softc *sc = device_get_softc(dev);
+
+	if (sc->chiptype != TYPE_DS1307)
+		return (ENXIO);
+	if (off >= DS1307_RAM_SIZE || size > DS1307_RAM_SIZE - off)
+		return (EINVAL);
+	if (size == 0)
+		return (0);
+	return (iic2errno(iicdev_readfrom(dev, DS1307_RAM_START + off,
+	    buf, size, IIC_WAIT)));
+}
+
+static int
+ds1307_ram_write(device_t dev, uint32_t off, uint32_t size, uint8_t *buf)
+{
+	struct ds13rtc_softc *sc = device_get_softc(dev);
+
+	if (sc->chiptype != TYPE_DS1307)
+		return (ENXIO);
+	if (off >= DS1307_RAM_SIZE || size > DS1307_RAM_SIZE - off)
+		return (EINVAL);
+	if (size == 0)
+		return (0);
+	return (iic2errno(iicdev_writeto(dev, DS1307_RAM_START + off,
+	    buf, size, IIC_WAIT)));
+}
+
+static int
+ds1307_nvram(SYSCTL_HANDLER_ARGS)
+{
+	uint8_t ram[DS1307_RAM_SIZE];
+	int error;
+
+	error = priv_check(req->td, PRIV_DRIVER);
+	if (error != 0)
+		return (error);
+	if (req->newptr != NULL && req->newlen != sizeof(ram))
+		return (EINVAL);
+	error = ds1307_ram_read(arg1, 0, sizeof(ram), ram);
+	if (error != 0)
+		return (error);
+	error = sysctl_handle_opaque(oidp, ram, sizeof(ram), req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	return (ds1307_ram_write(arg1, 0, sizeof(ram), ram));
+}
+
+static int
 ds13rtc_attach(device_t dev)
 {
 	struct ds13rtc_softc *sc;
@@ -582,6 +640,17 @@ ds13rtc_attach(device_t dev)
 	 * and write only works when the interrupts are available.
 	 */
 	config_intrhook_oneshot(ds13rtc_start, sc);
+	if (sc->chiptype == TYPE_DS1307) {
+		SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+		    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+		    "nvram", CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_MPSAFE |
+		    CTLFLAG_SKIP | CTLFLAG_SECURE,
+		    dev, 0, ds1307_nvram, "S", "Battery-backed RAM");
+#if defined(DEV_NVMEM) && defined(FDT)
+		OF_device_register_xref(OF_xref_from_node(ofw_bus_get_node(dev)),
+		    dev);
+#endif
+	}
 
 	return (0);
 }
@@ -589,7 +658,13 @@ ds13rtc_attach(device_t dev)
 static int
 ds13rtc_detach(device_t dev)
 {
+#if defined(DEV_NVMEM) && defined(FDT)
+	struct ds13rtc_softc *sc = device_get_softc(dev);
 
+	if (sc->chiptype == TYPE_DS1307)
+		OF_device_register_xref(OF_xref_from_node(ofw_bus_get_node(dev)),
+		    NULL);
+#endif
 	clock_unregister(dev);
 	return (0);
 }
@@ -599,6 +674,10 @@ static device_method_t ds13rtc_methods[] = {
 	DEVMETHOD(device_attach,	ds13rtc_attach),
 	DEVMETHOD(device_detach,	ds13rtc_detach),
 
+#ifdef DEV_NVMEM
+	DEVMETHOD(nvmem_read,		ds1307_ram_read),
+	DEVMETHOD(nvmem_write,		ds1307_ram_write),
+#endif
 	DEVMETHOD(clock_gettime,	ds13rtc_gettime),
 	DEVMETHOD(clock_settime,	ds13rtc_settime),
 
