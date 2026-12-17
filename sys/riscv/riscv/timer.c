@@ -37,6 +37,7 @@
  */
 
 #include "opt_platform.h"
+#include "opt_sg2042.h"
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -53,6 +54,7 @@
 #include <machine/cpufunc.h>
 #include <machine/md_var.h>
 #include <machine/sbi.h>
+#include <machine/thead.h>
 
 #include <dev/ofw/ofw_bus.h>
 #include <dev/ofw/openfirm.h>
@@ -89,10 +91,15 @@ static inline void
 set_timecmp(uint64_t timecmp)
 {
 
-	if (has_sstc)
+	if (has_sstc) {
 		csr_write(stimecmp, timecmp);
-	else
-		sbi_set_timer(timecmp);
+		return;
+	}
+#ifdef SG2042_STIMER
+	if (sg2042_set_timecmp(timecmp))
+		return;
+#endif
+	sbi_set_timer(timecmp);
 }
 
 static u_int
@@ -143,10 +150,7 @@ riscv_timer_intr(void *arg)
 
 	sc = (struct riscv_timer_softc *)arg;
 
-	if (has_sstc)
-		csr_write(stimecmp, -1UL);
-	else
-		sbi_set_timer(-1UL);
+	set_timecmp(UINT64_MAX);
 
 	if (sc->et.et_active)
 		sc->et.et_event_cb(&sc->et, sc->et.et_arg);

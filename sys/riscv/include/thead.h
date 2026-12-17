@@ -38,5 +38,6 @@ extern bool thead_disable_vector;
 extern bool has_errata_thead_pbmt;
 
 void thead_setup_cache(void);
+bool sg2042_set_timecmp(uint64_t);
 
 #endif /* _RISCV_THEAD_H_ */
