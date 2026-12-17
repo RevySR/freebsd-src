@@ -110,6 +110,9 @@ static volatile int aps_ready;
 /* Temporary variables for init_secondary()  */
 void *dpcpu[MAXCPU - 1];
 
+/* Keep the rotation independent of the hw.ncpu limit. */
+static u_int hart_count;
+
 static u_int
 hartid_to_cpuid(u_int hart)
 {
@@ -117,7 +120,7 @@ hartid_to_cpuid(u_int hart)
 
 	cpuid = hart;
 	if (cpuid < boot_hart)
-		cpuid += mp_maxid + 1;
+		cpuid += hart_count;
 	cpuid -= boot_hart;
 
 	return (cpuid);
@@ -495,6 +498,7 @@ cpu_mp_setmaxid(void)
 		mp_maxid = 0;
 	}
 
+	hart_count = mp_ncpus;
 	if (TUNABLE_INT_FETCH("hw.ncpu", &cores)) {
 		if (cores > 0 && cores < mp_ncpus) {
 			mp_ncpus = cores;

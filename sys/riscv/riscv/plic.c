@@ -296,7 +296,7 @@ plic_attach(device_t dev)
 	const char *name;
 	phandle_t node;
 	phandle_t xref;
-	uint32_t cpu;
+	int cpu;
 	int error;
 	int rid;
 	int nintr;
@@ -376,8 +376,10 @@ plic_attach(device_t dev)
 	 */
 	nintr = OF_getencprop_alloc_multi(node, "interrupts-extended",
 	    sizeof(uint32_t), (void **)&cells);
-	if (nintr <= 0) {
-		device_printf(dev, "Could not read interrupts-extended\n");
+	if (nintr <= 0 || (nintr & 1) != 0) {
+		if (nintr > 0)
+			OF_prop_free(cells);
+		device_printf(dev, "Invalid interrupts-extended property\n");
 		return (ENXIO);
 	}
 
@@ -400,11 +402,9 @@ plic_attach(device_t dev)
 
 		/* Get the corresponding cpuid. */
 		cpu = riscv_hartid_to_cpu(hart);
-		if (cpu < 0) {
-			device_printf(dev, "Invalid hart!\n");
-			OF_prop_free(cells);
-			return (ENXIO);
-		}
+		/* The DT also describes harts excluded by hw.ncpu. */
+		if (cpu < 0)
+			continue;
 
 		if (cpu == 0)
 			rid = i / 2;
