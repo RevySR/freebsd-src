@@ -1259,6 +1259,8 @@ eqos_axi_configure(struct eqos_softc *sc)
 	uint32_t val;
 
 	val = RD4(sc, GMAC_DMA_SYSBUS_MODE);
+	if (sc->dma_limit > BUS_SPACE_MAXADDR_32BIT)
+		val |= GMAC_DMA_SYSBUS_MODE_EAME;
 
 	/* Max Write Outstanding Req Limit */
 	val &= ~GMAC_DMA_SYSBUS_MODE_WR_OSR_LMT_MASK;
@@ -1305,7 +1307,7 @@ eqos_setup_dma(struct eqos_queue *q)
 	error = bus_dma_tag_create(
 	    bus_get_dma_tag(sc->dev),		/* Parent tag */
 	    DESC_ALIGN, DESC_BOUNDARY,		/* alignment, boundary */
-	    BUS_SPACE_MAXADDR_32BIT,		/* lowaddr */
+	    sc->dma_limit,			/* lowaddr */
 	    BUS_SPACE_MAXADDR,			/* highaddr */
 	    NULL, NULL,				/* filterfunc, filterarg */
 	    TX_DESC_SIZE, 1,			/* maxsize, nsegs */
@@ -1342,7 +1344,7 @@ eqos_setup_dma(struct eqos_queue *q)
 	error = bus_dma_tag_create(
 	    bus_get_dma_tag(sc->dev),		/* Parent tag */
 	    1, 0,				/* alignment, boundary */
-	    BUS_SPACE_MAXADDR_32BIT,		/* lowaddr */
+	    sc->dma_limit,			/* lowaddr */
 	    BUS_SPACE_MAXADDR,			/* highaddr */
 	    NULL, NULL,				/* filterfunc, filterarg */
 	    MCLBYTES*TX_MAX_SEGS, TX_MAX_SEGS,	/* maxsize, nsegs */
@@ -1367,7 +1369,7 @@ eqos_setup_dma(struct eqos_queue *q)
 	error = bus_dma_tag_create(
 	    bus_get_dma_tag(sc->dev),		/* Parent tag */
 	    DESC_ALIGN, DESC_BOUNDARY,		/* alignment, boundary */
-	    BUS_SPACE_MAXADDR_32BIT,		/* lowaddr */
+	    sc->dma_limit,			/* lowaddr */
 	    BUS_SPACE_MAXADDR,			/* highaddr */
 	    NULL, NULL,				/* filterfunc, filterarg */
 	    RX_DESC_SIZE, 1,			/* maxsize, nsegs */
@@ -1403,7 +1405,7 @@ eqos_setup_dma(struct eqos_queue *q)
 	error = bus_dma_tag_create(
 	    bus_get_dma_tag(sc->dev),		/* Parent tag */
 	    1, 0,				/* alignment, boundary */
-	    BUS_SPACE_MAXADDR_32BIT,		/* lowaddr */
+	    sc->dma_limit,			/* lowaddr */
 	    BUS_SPACE_MAXADDR,			/* highaddr */
 	    NULL, NULL,				/* filterfunc, filterarg */
 	    MCLBYTES, 1,			/* maxsize, nsegs */
@@ -1454,6 +1456,7 @@ eqos_attach(device_t dev)
 	int n;
 
 	/* default values */
+	sc->dma_limit = BUS_SPACE_MAXADDR_32BIT;
 	sc->phy_addr = MII_PHY_ANY;
 	sc->nqueues = 1;
 	sc->axi_wr_limit = 3;

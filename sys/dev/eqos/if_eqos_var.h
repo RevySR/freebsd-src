@@ -91,6 +91,7 @@ struct eqos_softc {
 	struct syscon		*grf;
 	int			grf_offset;
 #endif
+	bus_addr_t		dma_limit;
 	uint8_t			platform_version;
 	bool			no_hash;
 	uint8_t			mac[6];
