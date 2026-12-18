@@ -90,6 +90,17 @@ bool has_svinval;
 bool has_zicbom;
 bool has_zicboz;
 bool has_zicbop;
+static u_int cbom_block_size;
+u_int __read_frequently riscv_cbop_block_size;
+u_int __read_frequently riscv_cboz_block_size;
+
+SYSCTL_UINT(_machdep, OID_AUTO, cbom_block_size, CTLFLAG_RD,
+    &cbom_block_size, 0, "Common Zicbom block size in bytes");
+SYSCTL_UINT(_machdep, OID_AUTO, cbop_block_size, CTLFLAG_RD,
+    &riscv_cbop_block_size, 0, "Common Zicbop block size in bytes");
+SYSCTL_UINT(_machdep, OID_AUTO, cboz_block_size, CTLFLAG_RD,
+    &riscv_cboz_block_size, 0, "Common Zicboz block size in bytes");
+
 static bool has_zfh;
 static bool xtheadvector_present;
 static u_int thead_vlenb;
@@ -132,6 +143,7 @@ struct cpu_desc {
 	u_int		vlenb;
 	int		cbom_block_size;
 	int		cboz_block_size;
+	int		cbop_block_size;
 };
 
 struct cpu_desc cpu_desc[MAXCPU];
@@ -361,20 +373,24 @@ parse_mmu_fdt(struct cpu_desc *desc, phandle_t node)
 	}
 }
 
+static int
+cbo_block_size(phandle_t node, const char *name)
+{
+	pcell_t size;
+
+	if (OF_getencprop(node, name, &size, sizeof(size)) != sizeof(size) ||
+	    size == 0 || size > PAGE_SIZE || !powerof2(size))
+		return (0);
+	return (size);
+}
+
 static void
 parse_cbo_fdt(struct cpu_desc *desc, phandle_t node)
 {
-	int error;
 
-	error = OF_getencprop(node, "riscv,cbom-block-size",
-	    &desc->cbom_block_size, sizeof(desc->cbom_block_size));
-	if (error == -1)
-		desc->cbom_block_size = 0;
-
-	error = OF_getencprop(node, "riscv,cboz-block-size",
-	    &desc->cboz_block_size, sizeof(desc->cboz_block_size));
-	if (error == -1)
-		desc->cboz_block_size = 0;
+	desc->cbom_block_size = cbo_block_size(node, "riscv,cbom-block-size");
+	desc->cbop_block_size = cbo_block_size(node, "riscv,cbop-block-size");
+	desc->cboz_block_size = cbo_block_size(node, "riscv,cboz-block-size");
 }
 
 static int
@@ -594,9 +610,12 @@ update_global_capabilities(u_int cpu, struct cpu_desc *desc)
 
 	/* Z extension support. */
 	UPDATE_CAP(has_zfh, (desc->z_extensions & Z_ZFH) != 0);
-	UPDATE_CAP(has_zicbom, (desc->z_extensions & Z_ZICBOM) != 0);
-	UPDATE_CAP(has_zicboz, (desc->z_extensions & Z_ZICBOZ) != 0);
-	UPDATE_CAP(has_zicbop, (desc->z_extensions & Z_ZICBOP) != 0);
+	UPDATE_CAP(has_zicbom, (desc->z_extensions & Z_ZICBOM) != 0 &&
+	    desc->cbom_block_size == cpu_desc[0].cbom_block_size);
+	UPDATE_CAP(has_zicboz, (desc->z_extensions & Z_ZICBOZ) != 0 &&
+	    desc->cboz_block_size == cpu_desc[0].cboz_block_size);
+	UPDATE_CAP(has_zicbop, (desc->z_extensions & Z_ZICBOP) != 0 &&
+	    desc->cbop_block_size == cpu_desc[0].cbop_block_size);
 
 #undef UPDATE_CAP
 }
@@ -709,10 +728,24 @@ identify_cpu(u_int cpu)
 
 	update_global_capabilities(cpu, desc);
 	handle_cpu_quirks(cpu, desc);
-
-	if (has_zicbom && cpu == 0)
-		cbo_zicbom_setup_cache(desc->cbom_block_size);
 }
+
+/* cpu_mp_start() has collected the common capabilities by this point. */
+static void
+riscv_cbo_init(void *arg __unused)
+{
+	const struct cpu_desc *boot = &cpu_desc[0];
+
+	if (has_zicbom) {
+		cbom_block_size = boot->cbom_block_size;
+		cbo_zicbom_setup_cache(cbom_block_size);
+	}
+	if (has_zicbop)
+		riscv_cbop_block_size = boot->cbop_block_size;
+	if (has_zicboz)
+		riscv_cboz_block_size = boot->cboz_block_size;
+}
+SYSINIT(riscv_cbo, SI_SUB_CPU, SI_ORDER_MIDDLE, riscv_cbo_init, NULL);
 
 void
 printcpuinfo(u_int cpu)
