@@ -68,8 +68,7 @@
 #include <dev/pci/pcireg.h>
 
 #ifdef FDT
-#include <dev/ofw/openfirm.h>
-#include <dev/ofw/ofw_bus.h>
+#include <dev/fdt/fdt_common.h>
 #endif
 
 #include "if_rge_vendor.h"
@@ -215,6 +214,9 @@ rge_attach(device_t dev)
 	int i, rid;
 	int error;
 	int msic;
+#ifdef FDT
+	bool have_mac;
+#endif
 
 	sc = device_get_softc(dev);
 	sc->sc_dev = dev;
@@ -487,27 +489,22 @@ rge_attach(device_t dev)
 		}
 	}
 
+#ifdef FDT
+	/* An NVMEM provider may sleep while reading the address. */
+	have_mac = fdt_get_macaddr(ofw_bus_get_node(dev), eaddr.octet) == 0;
+#endif
 	RGE_LOCK(sc);
 	if (rge_chipinit(sc)) {
 		RGE_UNLOCK(sc);
 		goto fail;
 	}
 
-	rge_get_macaddr(sc, eaddr.octet);
 #ifdef FDT
-	{
-		phandle_t node;
-		uint8_t fdtmac[ETHER_ADDR_LEN];
-
-		node = ofw_bus_get_node(dev);
-		if (node > 0 && OF_getprop(node, "local-mac-address", fdtmac,
-		    sizeof(fdtmac)) == sizeof(fdtmac) &&
-		    !ETHER_IS_MULTICAST(fdtmac) && !ETHER_IS_ZERO(fdtmac)) {
-			memcpy(eaddr.octet, fdtmac, sizeof(fdtmac));
-			rge_set_macaddr(sc, eaddr.octet);
-		}
-	}
+	if (have_mac)
+		rge_set_macaddr(sc, eaddr.octet);
+	else
 #endif
+		rge_get_macaddr(sc, eaddr.octet);
 	RGE_UNLOCK(sc);
 
 	if (!ETHER_IS_VALID(eaddr)) {
