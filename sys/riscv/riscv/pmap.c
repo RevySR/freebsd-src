@@ -161,6 +161,7 @@
 #include <machine/machdep.h>
 #include <machine/md_var.h>
 #include <machine/ifunc.h>
+#include <machine/imsic.h>
 #include <machine/pcb.h>
 #include <machine/sbi.h>
 #include <machine/thead.h>
@@ -1182,6 +1183,20 @@ DEFINE_IFUNC(, void, pmap_invalidate_page,
 }
 
 static void
+pmap_remote_tlb(void *arg __unused)
+{
+
+	sfence_vma();
+}
+
+static void
+pmap_remote_icache(void *arg __unused)
+{
+
+	fence_i();
+}
+
+static void
 pmap_invalidate_all(pmap_t pmap)
 {
 	cpuset_t mask;
@@ -1196,8 +1211,14 @@ pmap_invalidate_all(pmap_t pmap)
 	 * all sfence_vma requests as global however.
 	 */
 	fence();
-	if (!CPU_EMPTY(&mask) && smp_started)
-		sbi_remote_sfence_vma(mask.__bits, 0, 0);
+	if (!CPU_EMPTY(&mask) && smp_started) {
+		if (riscv_imsic_ipi)
+			smp_rendezvous_cpus(hartmask_to_cpumask(mask),
+			    smp_no_rendezvous_barrier, pmap_remote_tlb,
+			    smp_no_rendezvous_barrier, NULL);
+		else
+			sbi_remote_sfence_vma(mask.__bits, 0, 0);
+	}
 	sfence_vma();
 	sched_unpin();
 }
@@ -5425,7 +5446,14 @@ pmap_sync_icache(pmap_t pmap, vm_offset_t va, vm_size_t sz)
 	fence_i();
 	if (!CPU_EMPTY(&mask) && smp_started) {
 		fence();
-		sbi_remote_fence_i(mask.__bits);
+#ifdef SMP
+		if (riscv_imsic_ipi)
+			smp_rendezvous_cpus(hartmask_to_cpumask(mask),
+			    smp_no_rendezvous_barrier, pmap_remote_icache,
+			    smp_no_rendezvous_barrier, NULL);
+		else
+#endif
+			sbi_remote_fence_i(mask.__bits);
 	}
 	sched_unpin();
 }
