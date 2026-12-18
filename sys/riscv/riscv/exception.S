@@ -182,9 +182,8 @@
 .endm
 
 .macro	do_ast
-	/* Disable interrupts */
-	csrr	a4, sstatus
 1:
+	/* Check for pending work with interrupts masked. */
 	csrci	sstatus, (SSTATUS_SIE)
 
 	ld	a1, PC_CURTHREAD(tp)
@@ -192,9 +191,8 @@
 
 	beqz	a2, 2f
 
-	/* Restore interrupts */
-	andi	a4, a4, (SSTATUS_SIE)
-	csrs	sstatus, a4
+	/* Signal delivery and exit processing can wait for IPIs. */
+	csrsi	sstatus, (SSTATUS_SIE)
 
 	/* Handle the ast */
 	mv	a0, sp
