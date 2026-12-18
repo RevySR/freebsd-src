@@ -357,7 +357,7 @@ ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr)
 	struct ufshci_request *req = tr->req;
 	struct ufshci_completion cpl;
 	uint8_t ocs;
-	bool retry, error, retriable;
+	bool retry, error, retriable, mapped;
 
 	mtx_assert(&hwq->qlock, MA_NOTOWNED);
 
@@ -384,8 +384,10 @@ ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr)
 	error = ufshci_req_queue_response_is_error(req_queue, ocs,
 	    &cpl.response_upiu);
 
-	/* Retry for admin commands. A failed controller must not retry. */
-	retriable = req->is_admin && !req_queue->ctrlr->is_failed;
+	/* A failed DMA load has no mapping to sync, unload or retry. */
+	mapped = req->payload_valid && tr->prdt_entry_cnt != 0;
+	retriable = req->is_admin && !req_queue->ctrlr->is_failed &&
+	    (!req->payload_valid || mapped);
 	retry = error && retriable &&
 	    req->retries < req_queue->ctrlr->retry_count;
 	if (retry)
@@ -398,7 +400,7 @@ ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr)
 		req->request_upiu.header.task_tag,
 	    ("response task_tag does not match request task_tag\n"));
 
-	if (!retry && req->payload_valid) {
+	if (mapped) {
 		bus_dmamap_sync(req_queue->dma_tag_payload,
 		    tr->payload_dma_map,
 		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
@@ -409,17 +411,17 @@ ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr)
 	/* Clear the UTRL Completion Notification register */
 	req_queue->qops.clear_cpl_ntf(req_queue->ctrlr, tr);
 
+	/* A retry prepares a new PRDT and reloads the payload map. */
+	if (mapped)
+		bus_dmamap_unload(req_queue->dma_tag_payload,
+		    tr->payload_dma_map);
+
 	if (retry) {
 		req->retries++;
 		ufshci_req_queue_submit_tracker(req_queue, tr,
 		    req->data_direction);
 		mtx_unlock(&hwq->qlock);
 		return;
-	}
-
-	if (req->payload_valid) {
-		bus_dmamap_unload(req_queue->dma_tag_payload,
-		    tr->payload_dma_map);
 	}
 
 	/*
@@ -459,21 +461,27 @@ ufshci_req_queue_process_completions(struct ufshci_req_queue *req_queue)
 	return (done);
 }
 
+struct ufshci_map_ctx {
+	struct ufshci_tracker *tr;
+	int error;
+	bool loaded;
+};
+
 static void
 ufshci_payload_map(void *arg, bus_dma_segment_t *seg, int nseg, int error)
 {
-	struct ufshci_tracker *tr = arg;
+	struct ufshci_map_ctx *ctx = arg;
+	struct ufshci_tracker *tr = ctx->tr;
 	struct ufshci_prdt_entry *prdt_entry;
 	int i;
 
-	/*
-	 * If the mapping operation failed, return immediately. The caller
-	 * is responsible for detecting the error status and failing the
-	 * tracker manually.
-	 */
 	if (error != 0) {
-		ufshci_printf(tr->req_queue->ctrlr,
-		    "Failed to map payload %d\n", error);
+		ctx->error = error;
+		return;
+	}
+	ctx->loaded = true;
+	if (nseg < 1 || nseg > UFSHCI_MAX_PRDT_ENTRY_COUNT) {
+		ctx->error = nseg < 1 ? EINVAL : EFBIG;
 		return;
 	}
 
@@ -500,27 +508,30 @@ ufshci_req_queue_prepare_prdt(struct ufshci_tracker *tr)
 {
 	struct ufshci_request *req = tr->req;
 	struct ufshci_utp_cmd_desc *cmd_desc = tr->ucd;
+	struct ufshci_map_ctx ctx = { .tr = tr };
 	int error;
 
 	tr->prdt_off = UFSHCI_UTP_XFER_REQ_SIZE + UFSHCI_UTP_XFER_RESP_SIZE;
-
 	memset(cmd_desc->prd_table, 0, sizeof(cmd_desc->prd_table));
 
-	/* Filling PRDT enrties with payload */
+	/*
+	 * BUS_DMA_NOWAIT makes the callback synchronous.  Some mapping
+	 * errors are reported only to the callback, including EFBIG.
+	 */
 	error = bus_dmamap_load_mem(tr->req_queue->dma_tag_payload,
-	    tr->payload_dma_map, &req->payload, ufshci_payload_map, tr,
+	    tr->payload_dma_map, &req->payload, ufshci_payload_map, &ctx,
 	    BUS_DMA_NOWAIT);
+	if (error == 0)
+		error = ctx.error;
 	if (error != 0) {
-		/*
-		 * The dmamap operation failed, so we manually fail the
-		 *  tracker here with UFSHCI_DESC_INVALID_PRDT_ATTRIBUTES.
-		 *
-		 * ufshci_req_queue_manual_complete_tracker must not be called
-		 *  with the req_queue lock held.
-		 */
+		if (ctx.loaded)
+			bus_dmamap_unload(tr->req_queue->dma_tag_payload,
+			    tr->payload_dma_map);
+		tr->prdt_entry_cnt = 0;
 		ufshci_printf(tr->req_queue->ctrlr,
-		    "bus_dmamap_load_mem returned with error:0x%x!\n", error);
+		    "Failed to map payload: %d\n", error);
 
+		/* Manual completion must run without the queue lock. */
 		mtx_unlock(&tr->hwq->qlock);
 		ufshci_req_queue_manual_complete_tracker(tr,
 		    UFSHCI_DESC_INVALID_PRDT_ATTRIBUTES,
