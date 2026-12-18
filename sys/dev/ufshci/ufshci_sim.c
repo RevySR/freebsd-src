@@ -206,7 +206,8 @@ ufshchi_sim_scsiio(struct cam_sim *sim, union ccb *ccb)
 	else
 		cdb = csio->cdb_io.cdb_bytes;
 
-	if (cdb == NULL || csio->cdb_len > sizeof(upiu->cdb)) {
+	if (cdb == NULL || csio->cdb_len > sizeof(upiu->cdb) ||
+	    payload_len > ctrlr->max_xfer_size) {
 		ccb->ccb_h.status = CAM_REQ_INVALID;
 		xpt_done(ccb);
 		return;
@@ -220,7 +221,7 @@ ufshchi_sim_scsiio(struct cam_sim *sim, union ccb *ccb)
 		uint32_t size;
 
 		if ((csio->ccb_h.flags & CAM_DATA_MASK) != CAM_DATA_VADDR ||
-		    payload == NULL || payload_len > ctrlr->max_xfer_size) {
+		    payload == NULL) {
 			ccb->ccb_h.status = CAM_REQ_INVALID;
 			xpt_done(ccb);
 			return;

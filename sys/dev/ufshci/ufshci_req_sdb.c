@@ -79,7 +79,7 @@ ufshci_req_sdb_cmd_desc_construct(struct ufshci_req_queue *req_queue,
     uint32_t num_entries, struct ufshci_controller *ctrlr)
 {
 	struct ufshci_hw_queue *hwq = &req_queue->hwq[UFSHCI_SDB_Q];
-	size_t ucd_allocsz, payload_allocsz;
+	size_t ucd_allocsz;
 	uint8_t *ucdmem;
 	int i, error;
 
@@ -95,7 +95,6 @@ ufshci_req_sdb_cmd_desc_construct(struct ufshci_req_queue *req_queue,
 	 */
 	ucd_allocsz = num_entries * sizeof(struct ufshci_utp_cmd_desc);
 	ucd_allocsz = roundup2(ucd_allocsz, ctrlr->page_size);
-	payload_allocsz = num_entries * ctrlr->max_xfer_size;
 
 	/*
 	 * Allocate physical memory for UTP Command Descriptor (UCD)
@@ -131,12 +130,12 @@ ufshci_req_sdb_cmd_desc_construct(struct ufshci_req_queue *req_queue,
 	req_queue->ucd = (struct ufshci_utp_cmd_desc *)ucdmem;
 
 	/*
-	 * Allocate physical memory for PRDT
-	 * Note: UFSHCI PRDT format is restricted to 8-byte alignment.
+	 * Each tracker maps one payload into its own PRDT.  Bound the
+	 * number of DMA segments by the capacity of that single table.
 	 */
 	error = bus_dma_tag_create(bus_get_dma_tag(ctrlr->dev), 8,
 	    ctrlr->page_size, BUS_SPACE_MAXADDR, BUS_SPACE_MAXADDR, NULL, NULL,
-	    payload_allocsz, howmany(payload_allocsz, ctrlr->page_size) + 1,
+	    ctrlr->max_xfer_size, UFSHCI_MAX_PRDT_ENTRY_COUNT,
 	    ctrlr->page_size, 0, NULL, NULL, &req_queue->dma_tag_payload);
 	if (error != 0) {
 		ufshci_printf(ctrlr, "request prdt tag create failed %d\n",

@@ -426,7 +426,9 @@ ufshci_ctrlr_construct(struct ufshci_controller *ctrlr, device_t dev)
 	 * performance reason.
 	 */
 	ctrlr->page_size = PAGE_SIZE;
-	ctrlr->max_xfer_size = ctrlr->page_size * UFSHCI_MAX_PRDT_ENTRY_COUNT;
+	/* Keep one PRDT entry for a nonzero offset in the first page. */
+	ctrlr->max_xfer_size =
+	    ctrlr->page_size * (UFSHCI_MAX_PRDT_ENTRY_COUNT - 1);
 
 	timeout_period = UFSHCI_DEFAULT_TIMEOUT_PERIOD;
 	TUNABLE_INT_FETCH("hw.ufshci.timeout_period", &timeout_period);
