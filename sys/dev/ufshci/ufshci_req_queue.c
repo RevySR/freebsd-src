@@ -885,6 +885,8 @@ ufshci_req_queue_submit_tracker(struct ufshci_req_queue *req_queue,
 		 * manual completion path, so the descriptor must not be
 		 * built and the doorbell must not be rung.
 		 */
+		tr->prdt_entry_cnt = 0;
+		tr->prdt_off = 0;
 		if (req->payload_valid &&
 		    ufshci_req_queue_prepare_prdt(tr) != 0)
 			return;

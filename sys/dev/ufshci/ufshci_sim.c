@@ -149,11 +149,34 @@ ufshci_sim_translate_ufs_to_scsi_lun(uint8_t ufs_lun)
 	    (RPL_LUNDATA_ATYP_EXTLUN | RPL_LUNDATA_EXT_EAM_WK) << 8);
 }
 
+/*
+ * PRDT byte counts must describe whole dwords.  CAM can request an
+ * odd number of bytes for commands such as INQUIRY.  Keep the original
+ * count in the UPIU and map a padded, private buffer for the DMA.
+ */
+struct ufshci_padded_io {
+	union ccb *ccb;
+	uint8_t data[];
+};
+
+static void
+ufshci_padded_done(void *arg, const struct ufshci_completion *cpl, bool error)
+{
+	struct ufshci_padded_io *io = arg;
+	union ccb *ccb = io->ccb;
+
+	if (!error && (ccb->ccb_h.flags & CAM_DIR_MASK) == CAM_DIR_IN)
+		memcpy(ccb->csio.data_ptr, io->data, ccb->csio.dxfer_len);
+	free(io, M_UFSHCI);
+	ufshci_sim_scsiio_done(ccb, cpl, error);
+}
+
 static void
 ufshchi_sim_scsiio(struct cam_sim *sim, union ccb *ccb)
 {
 	struct ccb_scsiio *csio = &ccb->csio;
 	struct ufshci_request *req;
+	struct ufshci_padded_io *io;
 	void *payload;
 	struct ufshci_cmd_command_upiu *upiu;
 	uint8_t *cdb;
@@ -176,7 +199,7 @@ ufshchi_sim_scsiio(struct cam_sim *sim, union ccb *ccb)
 	payload = csio->data_ptr;
 
 	payload_len = csio->dxfer_len;
-	is_write = csio->ccb_h.flags & CAM_DIR_OUT;
+	is_write = (csio->ccb_h.flags & CAM_DIR_MASK) == CAM_DIR_OUT;
 
 	if (csio->ccb_h.flags & CAM_CDB_POINTER)
 		cdb = csio->cdb_io.cdb_ptr;
@@ -189,14 +212,35 @@ ufshchi_sim_scsiio(struct cam_sim *sim, union ccb *ccb)
 		return;
 	}
 
-	/* TODO: Check other data type */
-	if ((csio->ccb_h.flags & CAM_DATA_MASK) == CAM_DATA_BIO)
+	io = NULL;
+	if ((csio->ccb_h.flags & CAM_DATA_MASK) == CAM_DATA_BIO) {
 		req = ufshci_allocate_request_bio((struct bio *)payload,
 		    M_NOWAIT, ufshci_sim_scsiio_done, ccb);
-	else
+	} else if ((payload_len & 3) != 0) {
+		uint32_t size;
+
+		if ((csio->ccb_h.flags & CAM_DATA_MASK) != CAM_DATA_VADDR ||
+		    payload == NULL || payload_len > ctrlr->max_xfer_size) {
+			ccb->ccb_h.status = CAM_REQ_INVALID;
+			xpt_done(ccb);
+			return;
+		}
+		size = roundup2(payload_len, 4);
+		io = malloc(sizeof(*io) + size, M_UFSHCI, M_NOWAIT | M_ZERO);
+		if (io != NULL) {
+			io->ccb = ccb;
+			if (is_write)
+				memcpy(io->data, payload, payload_len);
+			req = ufshci_allocate_request_vaddr(io->data, size,
+			    M_NOWAIT, ufshci_padded_done, io);
+		} else
+			req = NULL;
+	} else {
 		req = ufshci_allocate_request_vaddr(payload, payload_len,
 		    M_NOWAIT, ufshci_sim_scsiio_done, ccb);
+	}
 	if (req == NULL) {
+		free(io, M_UFSHCI);
 		ccb->ccb_h.status = CAM_RESRC_UNAVAIL;
 		xpt_done(ccb);
 		return;
@@ -221,8 +265,9 @@ ufshchi_sim_scsiio(struct cam_sim *sim, union ccb *ccb)
 	upiu = (struct ufshci_cmd_command_upiu *)&req->request_upiu;
 	memset(upiu, 0, req->request_size);
 	upiu->header.trans_type = UFSHCI_UPIU_TRANSACTION_CODE_COMMAND;
-	upiu->header.operational_flags = is_write ? UFSHCI_OPERATIONAL_FLAG_W :
-						    UFSHCI_OPERATIONAL_FLAG_R;
+	if (data_direction != UFSHCI_DATA_DIRECTION_NO_DATA_TRANSFER)
+		upiu->header.operational_flags = is_write ?
+		    UFSHCI_OPERATIONAL_FLAG_W : UFSHCI_OPERATIONAL_FLAG_R;
 	upiu->header.lun = ufshci_sim_translate_scsi_to_ufs_lun(
 	    csio->ccb_h.target_lun);
 	upiu->header.cmd_set_type = UFSHCI_COMMAND_SET_TYPE_SCSI;
@@ -240,11 +285,13 @@ ufshchi_sim_scsiio(struct cam_sim *sim, union ccb *ccb)
 		 */
 		xpt_freeze_devq(ccb->ccb_h.path, 1);
 		ccb->ccb_h.status = CAM_REQUEUE_REQ | CAM_DEV_QFRZN;
+		free(io, M_UFSHCI);
 		ufshci_free_request(req);
 		xpt_done(ccb);
 		return;
 	} else if (error) {
 		ccb->ccb_h.status = CAM_REQ_INVALID;
+		free(io, M_UFSHCI);
 		ufshci_free_request(req);
 		xpt_done(ccb);
 		return;
