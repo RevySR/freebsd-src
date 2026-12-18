@@ -33,4 +33,15 @@ extern u_int riscv_cboz_block_size;
 
 void cbo_zicbom_setup_cache(int cbom_block_size);
 
+/* Only use CBO.ZERO on complete, naturally aligned pages. */
+static __inline void
+riscv_cbo_zero_page(void *page, u_int block)
+{
+	char *p;
+
+	for (p = page; p < (char *)page + PAGE_SIZE; p += block)
+		__asm __volatile(".option push; .option arch, +zicboz\n"
+		    "cbo.zero (%0); .option pop" :: "r"(p) : "memory");
+}
+
 #endif	/* _RISCV_CBO_H_ */

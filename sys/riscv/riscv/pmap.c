@@ -157,6 +157,7 @@
 #include <vm/vm_dumpset.h>
 #include <vm/uma.h>
 
+#include <machine/cbo.h>
 #include <machine/cpu.h>
 #include <machine/machdep.h>
 #include <machine/md_var.h>
@@ -373,7 +374,10 @@ static __inline void
 pagezero(void *p)
 {
 
-	bzero(p, PAGE_SIZE);
+	if (riscv_cboz_block_size != 0)
+		riscv_cbo_zero_page(p, riscv_cboz_block_size);
+	else
+		bzero(p, PAGE_SIZE);
 }
 
 #define	pmap_l0_index(va)	(((va) >> L0_SHIFT) & Ln_ADDR_MASK)
