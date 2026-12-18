@@ -10,6 +10,7 @@ riscv/spacemit/k3_reset.c	optional k3_apmu syscon clk hwreset fdt
 riscv/spacemit/k3_power.c	optional k3_apmu syscon clk hwreset fdt
 riscv/spacemit/k3_pcie.c	optional k3_pcie pci syscon clk hwreset phy regulator fdt_pinctrl fdt
 riscv/spacemit/k3_eqos.c	optional k3_eqos eqos syscon fdt clk gpio hwreset fdt_pinctrl
+riscv/spacemit/k3_ufshci.c	optional ufshci clk hwreset fdt
 riscv/spacemit/k3_pinctrl.c	optional k3_pinctrl fdt_pinctrl clk syscon fdt
 riscv/spacemit/k3_gpio.c	optional k3_gpio clk gpio fdt_pinctrl fdt
 riscv/spacemit/k3_i2c.c		optional k3_i2c fdt_pinctrl clk hwreset iicbus fdt
