@@ -99,6 +99,7 @@ struct bus_dmamap {
 	u_int			flags;
 #define	DMAMAP_COULD_BOUNCE	(1 << 0)
 #define	DMAMAP_FROM_DMAMEM	(1 << 1)
+#define	DMAMAP_COHERENT		(1 << 2)
 	int			sync_count;
 	struct sync_list	slist[];
 };
@@ -122,6 +123,19 @@ static MALLOC_DEFINE(M_BUSDMA, "busdma", "busdma metadata");
 #define	dmat_nsegments(dmat)	((dmat)->common.nsegments)
 
 #include "../../kern/subr_busdma_bounce.c"
+
+/*
+ * A buffer may start partway through a page.  Both ends can require
+ * separate bounce pages even when the total length is one page.
+ */
+static bus_size_t
+bounce_max_pages(bus_size_t maxsize)
+{
+
+	if (maxsize == 0)
+		return (0);
+	return (atop(maxsize - 1) + 2);
+}
 
 /*
  * Allocate a device specific dma_tag.
@@ -159,12 +173,15 @@ bounce_bus_dma_tag_create(bus_dma_tag_t parent, bus_size_t alignment,
 	}
 
 	if (newtag->common.lowaddr < ptoa((vm_paddr_t)Maxmem) ||
-	    newtag->common.alignment > 1)
+	    newtag->common.alignment > 1 ||
+	    ((newtag->bounce_flags & BF_COHERENT) == 0 &&
+	    dcache_line_size > 1))
 		newtag->bounce_flags |= BF_COULD_BOUNCE;
 
 	if (((newtag->bounce_flags & BF_COULD_BOUNCE) != 0) &&
 	    (flags & BUS_DMA_ALLOCNOW) != 0) {
 		struct bounce_zone *bz;
+		bus_size_t pages;
 
 		/* Must bounce */
 		if ((error = alloc_bounce_zone(newtag)) != 0) {
@@ -173,12 +190,11 @@ bounce_bus_dma_tag_create(bus_dma_tag_t parent, bus_size_t alignment,
 		}
 		bz = newtag->bounce_zone;
 
-		if (ptoa(bz->total_bpages) < maxsize) {
-			int pages;
-
-			pages = atop(round_page(maxsize)) - bz->total_bpages;
-
-			/* Add pages to our bounce pool */
+		pages = bounce_max_pages(maxsize);
+		if (pages > INT_MAX)
+			error = ENOMEM;
+		else if (pages > bz->total_bpages) {
+			pages -= bz->total_bpages;
 			if (alloc_bounce_pages(newtag, pages) < pages)
 				error = ENOMEM;
 		}
@@ -285,16 +301,18 @@ bounce_bus_dmamap_create(bus_dma_tag_t dmat, int flags, bus_dmamap_t *mapp)
 		 * Attempt to add pages to our pool on a per-instance
 		 * basis up to a sane limit.
 		 */
-		if (dmat->common.alignment > 1)
+		if (dmat->common.alignment > 1 ||
+		    dmat->common.lowaddr >= ptoa((vm_paddr_t)Maxmem))
 			maxpages = MAX_BPAGES;
 		else
 			maxpages = MIN(MAX_BPAGES, Maxmem -
 			    atop(dmat->common.lowaddr));
 		if ((dmat->bounce_flags & BF_MIN_ALLOC_COMP) == 0 ||
 		    (bz->map_count > 0 && bz->total_bpages < maxpages)) {
-			pages = MAX(atop(dmat->common.maxsize), 1);
+			pages = MIN(bounce_max_pages(dmat->common.maxsize),
+			    (bus_size_t)maxpages);
 			pages = MIN(maxpages - bz->total_bpages, pages);
-			pages = MAX(pages, 1);
+			pages = MAX(pages, 2);
 			if (alloc_bounce_pages(dmat, pages) < pages)
 				error = ENOMEM;
 			if ((dmat->bounce_flags & BF_MIN_ALLOC_COMP)
@@ -403,6 +421,8 @@ bounce_bus_dmamem_alloc(bus_dma_tag_t dmat, void** vaddr, int flags,
 		return (ENOMEM);
 	}
 	(*mapp)->flags = DMAMAP_FROM_DMAMEM;
+	if (attr == VM_MEMATTR_UNCACHEABLE)
+		(*mapp)->flags |= DMAMAP_COHERENT;
 
 	/*
 	 * Allocate the buffer from the malloc(9) allocator if...
@@ -483,6 +503,25 @@ bounce_bus_dmamem_free(bus_dma_tag_t dmat, void *vaddr, bus_dmamap_t map)
 	    dmat->bounce_flags);
 }
 
+/*
+ * POSTREAD invalidates a whole cache block.  Keep unrelated CPU writes
+ * out of that block by bouncing partial first and last pages.  Mbufs and
+ * allocations owned by busdma already exclude concurrent CPU access.
+ * Device-read-only mappings never invalidate the surrounding cache block.
+ */
+static bool
+must_bounce(bus_dma_tag_t dmat, bus_addr_t pa, bus_size_t len, int flags)
+{
+
+	if (addr_needs_bounce(dmat, pa))
+		return (true);
+	if ((dmat->bounce_flags & BF_COHERENT) != 0 ||
+	    (flags & (BUS_DMA_LOAD_MBUF | BUS_DMA_NOWRITE)) != 0 ||
+	    dcache_line_size <= 1)
+		return (false);
+	return (!__is_aligned(pa | len, dcache_line_size));
+}
+
 static void
 _bus_dmamap_count_phys(bus_dma_tag_t dmat, bus_dmamap_t map, vm_paddr_t buf,
     bus_size_t buflen, int flags)
@@ -497,12 +536,9 @@ _bus_dmamap_count_phys(bus_dma_tag_t dmat, bus_dmamap_t map, vm_paddr_t buf,
 		 */
 		curaddr = buf;
 		while (buflen != 0) {
-			sgsize = buflen;
-			if (addr_needs_bounce(dmat, curaddr)) {
-				sgsize = MIN(sgsize,
-				    PAGE_SIZE - (curaddr & PAGE_MASK));
+			sgsize = MIN(buflen, PAGE_SIZE - (curaddr & PAGE_MASK));
+			if (must_bounce(dmat, curaddr, sgsize, flags))
 				map->pagesneeded++;
-			}
 			curaddr += sgsize;
 			buflen -= sgsize;
 		}
@@ -540,11 +576,8 @@ _bus_dmamap_count_pages(bus_dma_tag_t dmat, bus_dmamap_t map, pmap_t pmap,
 				paddr = pmap_kextract(vaddr);
 			else
 				paddr = pmap_extract(pmap, vaddr);
-			if (addr_needs_bounce(dmat, paddr)) {
-				sg_len = roundup2(sg_len,
-				    dmat->common.alignment);
+			if (must_bounce(dmat, paddr, sg_len, flags))
 				map->pagesneeded++;
-			}
 			vaddr += sg_len;
 		}
 		CTR1(KTR_BUSDMA, "pagesneeded= %d\n", map->pagesneeded);
@@ -583,13 +616,14 @@ bounce_bus_dmamap_load_phys(bus_dma_tag_t dmat, bus_dmamap_t map,
 	while (buflen > 0) {
 		curaddr = buf;
 		sgsize = buflen;
-		if (((dmat->bounce_flags & BF_COULD_BOUNCE) != 0) &&
-		    map->pagesneeded != 0 &&
-		    addr_needs_bounce(dmat, curaddr)) {
+		if (map->pagesneeded != 0)
 			sgsize = MIN(sgsize, PAGE_SIZE - (curaddr & PAGE_MASK));
+		if (map->pagesneeded != 0 &&
+		    must_bounce(dmat, curaddr, sgsize, flags)) {
 			curaddr = add_bounce_page(dmat, map, 0, curaddr,
 			    sgsize);
-		} else if ((dmat->bounce_flags & BF_COHERENT) == 0) {
+		} else if ((dmat->bounce_flags & BF_COHERENT) == 0 &&
+		    (map->flags & DMAMAP_COHERENT) == 0) {
 			if (map->sync_count > 0)
 				sl_end = sl->paddr + sl->datacount;
 
@@ -668,14 +702,12 @@ bounce_bus_dmamap_load_buffer(bus_dma_tag_t dmat, bus_dmamap_t map, void *buf,
 		 * Compute the segment size, and adjust counts.
 		 */
 		sgsize = MIN(buflen, PAGE_SIZE - (curaddr & PAGE_MASK));
-		if (((dmat->bounce_flags & BF_COULD_BOUNCE) != 0) &&
-		    map->pagesneeded != 0 &&
-		    addr_needs_bounce(dmat, curaddr)) {
-			sgsize = roundup2(sgsize, dmat->common.alignment);
-			sgsize = MIN(sgsize, buflen);
+		if (map->pagesneeded != 0 &&
+		    must_bounce(dmat, curaddr, sgsize, flags)) {
 			curaddr = add_bounce_page(dmat, map, kvaddr, curaddr,
 			    sgsize);
-		} else if ((dmat->bounce_flags & BF_COHERENT) == 0) {
+		} else if ((dmat->bounce_flags & BF_COHERENT) == 0 &&
+		    (map->flags & DMAMAP_COHERENT) == 0) {
 			if (map->sync_count > 0) {
 				sl_pend = sl->paddr + sl->datacount;
 				sl_vend = sl->vaddr + sl->datacount;
@@ -877,9 +909,11 @@ bounce_bus_dmamap_sync(bus_dma_tag_t dmat, bus_dmamap_t map,
 
 		if ((op & BUS_DMASYNC_POSTREAD) != 0) {
 			while (bpage != NULL) {
-				if ((dmat->bounce_flags & BF_COHERENT) == 0)
+				if ((dmat->bounce_flags & BF_COHERENT) == 0) {
 					cpu_dcache_inv_range(bpage->vaddr,
 					    bpage->datacount);
+					fence();
+				}
 				tempvaddr = NULL;
 				datavaddr = bpage->datavaddr;
 				if (datavaddr == NULL) {
@@ -911,12 +945,8 @@ bounce_bus_dmamap_sync(bus_dma_tag_t dmat, bus_dmamap_t map,
 			dma_dcache_sync(sl, op);
 	}
 
-	if ((op & (BUS_DMASYNC_PREREAD | BUS_DMASYNC_PREWRITE)) != 0) {
-		/*
-		 * Wait for the bcopy to complete before any DMA operations.
-		 */
-		fence();
-	}
+	/* Order cache operations before the next CPU or device access. */
+	fence();
 }
 
 struct bus_dma_impl bus_dma_bounce_impl = {

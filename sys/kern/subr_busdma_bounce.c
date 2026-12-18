@@ -337,6 +337,7 @@ add_bounce_page(bus_dma_tag_t dmat, bus_dmamap_t map, void *vaddr,
 {
 	struct bounce_zone *bz;
 	struct bounce_page *bpage;
+	bool keep_offset;
 
 	KASSERT(dmat->bounce_zone != NULL, ("no bounce zone in dma tag"));
 	KASSERT(map != NULL, ("add_bounce_page: bad map %p", map));
@@ -367,7 +368,13 @@ add_bounce_page(bus_dma_tag_t dmat, bus_dmamap_t map, void *vaddr,
 	bz->active_bpages++;
 	mtx_unlock(&bounce_lock);
 
-	if (dmat_flags(dmat) & BUS_DMA_KEEP_PG_OFFSET) {
+	keep_offset = (dmat_flags(dmat) & BUS_DMA_KEEP_PG_OFFSET) != 0;
+#ifdef __riscv
+	/* Preserve page boundaries when only a cache line is shared. */
+	if (!addr_needs_bounce(dmat, addr))
+		keep_offset = true;
+#endif
+	if (keep_offset) {
 		/* Page offset needs to be preserved. */
 #if defined(__amd64__)
 		bpage->vaddr += addr1 & PAGE_MASK;
@@ -412,7 +419,7 @@ free_bounce_pages(bus_dma_tag_t dmat, bus_dmamap_t map)
 		bpage->datavaddr = NULL;
 		bpage->datacount = 0;
 
-		if (dmat_flags(dmat) & BUS_DMA_KEEP_PG_OFFSET) {
+		if ((bpage->busaddr & PAGE_MASK) != 0) {
 			/*
 			 * Reset the bounce page to start at offset 0.
 			 * Other uses of this bounce page may need to

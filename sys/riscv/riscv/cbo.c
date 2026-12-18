@@ -46,7 +46,8 @@ cbo_zicbom_cpu_dcache_wbinv_range(void *va, vm_size_t len)
 	va = __align_down(va, dcache_line_size);
 	for (addr = va; addr < end; addr += dcache_line_size)
 		__asm __volatile(".option push; .option arch, +zicbom\n"
-				 "cbo.flush (%0); .option pop\n" :: "r"(addr));
+				 "cbo.flush (%0); .option pop\n" :: "r"(addr) :
+				 "memory");
 }
 
 static void
@@ -65,7 +66,8 @@ cbo_zicbom_cpu_dcache_inv_range(void *va, vm_size_t len)
 	va = __align_down(va, dcache_line_size);
 	for (addr = va; addr < end; addr += dcache_line_size)
 		__asm __volatile(".option push; .option arch, +zicbom\n"
-				 "cbo.inval (%0); .option pop\n" :: "r"(addr));
+				 "cbo.inval (%0); .option pop\n" :: "r"(addr) :
+				 "memory");
 }
 
 static void
@@ -86,7 +88,8 @@ cbo_zicbom_cpu_dcache_wb_range(void *va, vm_size_t len)
 	va = __align_down(va, dcache_line_size);
 	for (addr = va; addr < end; addr += dcache_line_size)
 		__asm __volatile(".option push; .option arch, +zicbom\n"
-				 "cbo.clean (%0); .option pop\n" :: "r"(addr));
+				 "cbo.clean (%0); .option pop\n" :: "r"(addr) :
+				 "memory");
 }
 
 void
