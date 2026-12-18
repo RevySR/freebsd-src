@@ -97,6 +97,8 @@
 #define	YT8531_SYNCE_CFG		0xa012
 #define	 EN_SYNC_E			(1 << 6)
 
+#define	RGMII_DEFAULT_DLY		1950
+
 #define	LOWEST_SET_BIT(mask)		((((mask) - 1) & (mask)) ^ (mask))
 #define	SHIFTIN(x, mask)		((x) * LOWEST_SET_BIT(mask))
 
@@ -347,7 +349,13 @@ mcommphy_fdt_get_config(struct mcommphy_softc *sc)
 	if (OF_hasprop(cfg->phynode, "motorcomm,tx-clk-1000-inverted"))
 		sc->tx_1000_inv = true;
 
-	/* Grab raw delay values (picoseconds); adjusted later. */
+	/* Use the nominal RGMII delays unless the PHY overrides them. */
+	if (cfg->con_type == MII_CONTYPE_RGMII_ID ||
+	    cfg->con_type == MII_CONTYPE_RGMII_RXID)
+		sc->rx_delay_ps = RGMII_DEFAULT_DLY;
+	if (cfg->con_type == MII_CONTYPE_RGMII_ID ||
+	    cfg->con_type == MII_CONTYPE_RGMII_TXID)
+		sc->tx_delay_ps = RGMII_DEFAULT_DLY;
 	if (OF_getencprop(cfg->phynode, "rx-internal-delay-ps", &val,
 	    sizeof(val)) > 0) {
 		sc->rx_delay_ps = val;
