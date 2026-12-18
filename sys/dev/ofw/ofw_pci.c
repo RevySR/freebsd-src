@@ -84,6 +84,17 @@ ofw_pci_probe(device_t dev)
 static const struct ofw_bus_devinfo*
 pci_ofw_get_devinfo(device_t bus, device_t dev)
 {
+	const struct ofw_bus_devinfo *di;
+	device_t bridge, upstream;
 
-	return OFW_BUS_GET_DEVINFO(device_get_parent(bus), dev);
+	bridge = device_get_parent(bus);
+	di = OFW_BUS_GET_DEVINFO(bridge, dev);
+	if (di != NULL)
+		return (di);
+	/* A generic PCI-PCI bridge has no OFW methods of its own. */
+	upstream = device_get_parent(bridge);
+	if (upstream != NULL && device_get_driver(upstream) ==
+	    device_get_driver(bus))
+		return (OFW_BUS_GET_DEVINFO(upstream, dev));
+	return (NULL);
 }

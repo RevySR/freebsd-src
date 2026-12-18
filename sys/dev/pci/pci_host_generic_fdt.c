@@ -81,7 +81,7 @@ struct pci_ofw_devinfo {
 
 static int generic_pcie_fdt_probe(device_t dev);
 static int parse_pci_mem_ranges(device_t, struct generic_pcie_core_softc *);
-static int generic_pcie_ofw_bus_attach(device_t);
+static void generic_pcie_ofw_bus_attach(device_t, phandle_t);
 static const struct ofw_bus_devinfo *generic_pcie_ofw_get_devinfo(device_t,
     device_t);
 
@@ -141,10 +141,9 @@ pci_host_generic_setup_fdt(device_t dev)
 		return (ENXIO);
 
 	/* Attach OFW bus */
-	if (generic_pcie_ofw_bus_attach(dev) != 0)
-		return (ENXIO);
-
 	node = ofw_bus_get_node(dev);
+	if (node > 0)
+		generic_pcie_ofw_bus_attach(dev, node);
 	if (sc->base.coherent == 0) {
 		sc->base.coherent = OF_hasprop(node, "dma-coherent");
 	}
@@ -452,19 +451,16 @@ generic_pcie_ofw_get_devinfo(device_t bus, device_t child)
 
 /* Helper functions */
 
-static int
-generic_pcie_ofw_bus_attach(device_t dev)
+static void
+generic_pcie_ofw_bus_attach(device_t dev, phandle_t parent)
 {
 	struct generic_pcie_fdt_softc *sc;
 	struct pci_ofw_devinfo *di;
-	phandle_t parent, node;
+	phandle_t node;
 	pcell_t reg[5];
 	ssize_t len;
 
 	sc = device_get_softc(dev);
-	parent = ofw_bus_get_node(dev);
-	if (parent == 0)
-		return (0);
 
 	/* Iterate through all bus subordinates */
 	for (node = OF_child(parent); node > 0; node = OF_peer(node)) {
@@ -482,9 +478,10 @@ generic_pcie_ofw_bus_attach(device_t dev)
 		di->slot = OFW_PCI_PHYS_HI_DEVICE(reg[0]);
 		di->bus = OFW_PCI_PHYS_HI_BUS(reg[0]);
 		STAILQ_INSERT_TAIL(&sc->pci_ofw_devlist, di, pci_ofw_link);
+		if (di->di_dinfo.obd_type != NULL &&
+		    strcmp(di->di_dinfo.obd_type, "pci") == 0)
+			generic_pcie_ofw_bus_attach(dev, node);
 	}
-
-	return (0);
 }
 
 static device_method_t generic_pcie_fdt_methods[] = {
