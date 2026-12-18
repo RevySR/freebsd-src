@@ -85,7 +85,6 @@
 #define	YT8531_RGMII_CONFIG1		0xa003
 #define	 RX_DELAY_SEL_SHIFT		10
 #define	 RX_DELAY_SEL_MASK		0xf
-#define	 RXC_DLY_THRESH			2250
 #define	 RXC_DLY_ADDON			1900
 #define	 TX_DELAY_SEL_FE_MASK		0xf
 #define	 TX_DELAY_SEL_FE_SHIFT		4
@@ -264,28 +263,36 @@ mcommphy_yt8531_setup_delay(struct mii_softc *sc)
 {
 	struct mcommphy_softc *mcomm_sc = (struct mcommphy_softc *)sc;
 	uint16_t reg, oldaddr;
-	int rx_delay = 0, tx_delay = 0;
-	bool rxc_dly_en_off = false;
+	u_int rx_delay, tx_delay;
+	bool extra;
 
-	if (mcomm_sc->rx_delay_ps > RXC_DLY_THRESH) {
-		rx_delay = (mcomm_sc->rx_delay_ps - RXC_DLY_ADDON) /
-		    INTERNAL_DLY_DIV;
-	} else if (mcomm_sc->rx_delay_ps > 0) {
-		rx_delay = mcomm_sc->rx_delay_ps / INTERNAL_DLY_DIV;
-		rxc_dly_en_off = true;
-	}
-
-	if (mcomm_sc->tx_delay_ps > 0) {
-		tx_delay = mcomm_sc->tx_delay_ps / INTERNAL_DLY_DIV;
-	}
+	/*
+	 * The RX delay can include an additional 1.9 ns before the
+	 * sixteen 150 ps taps. In particular, 2050 ps needs both.
+	 */
+	rx_delay = mcomm_sc->rx_delay_ps;
+	tx_delay = mcomm_sc->tx_delay_ps;
+	extra = rx_delay >= RXC_DLY_ADDON &&
+	    (rx_delay - RXC_DLY_ADDON) % INTERNAL_DLY_DIV == 0;
+	if (extra)
+		rx_delay -= RXC_DLY_ADDON;
+	if (rx_delay % INTERNAL_DLY_DIV != 0 ||
+	    rx_delay / INTERNAL_DLY_DIV > RX_DELAY_SEL_MASK ||
+	    tx_delay % INTERNAL_DLY_DIV != 0 ||
+	    tx_delay / INTERNAL_DLY_DIV > TX_DELAY_SEL_MASK)
+		return (EINVAL);
+	rx_delay /= INTERNAL_DLY_DIV;
+	tx_delay /= INTERNAL_DLY_DIV;
 
 	oldaddr = PHY_READ(sc, EXT_REG_ADDR);
 
 	/* Modifying Chip Config register */
 	PHY_WRITE(sc, EXT_REG_ADDR, YT8531_CHIP_CONFIG);
 	reg = PHY_READ(sc, EXT_REG_DATA);
-	if (rxc_dly_en_off)
-		reg &= ~(RXC_DLY_EN);
+	if (extra)
+		reg |= RXC_DLY_EN;
+	else
+		reg &= ~RXC_DLY_EN;
 	PHY_WRITE(sc, EXT_REG_DATA, reg);
 
 	/* Modifying RGMII Config1 register */
