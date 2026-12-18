@@ -856,15 +856,12 @@ const struct efi_ops *active_efi_ops = &efi_ops;
 static int
 efirt_modevents(module_t m, int event, void *arg __unused)
 {
-	int error;
 
 	switch (event) {
 	case MOD_LOAD:
 		mtx_init(&efi_lock, "efi", NULL, MTX_DEF);
-		error = efi_init();
-		if (error != 0)
-			mtx_destroy(&efi_lock);
-		return (error);
+		/* A failed MOD_LOAD is followed by MOD_UNLOAD. */
+		return (efi_init());
 
 	case MOD_UNLOAD:
 		efi_uninit();
