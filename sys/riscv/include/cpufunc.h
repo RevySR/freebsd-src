@@ -81,6 +81,13 @@ intr_enable(void)
 	);
 }
 
+static __inline void
+riscv_wfi(void)
+{
+
+	__asm __volatile("fence; wfi" ::: "memory");
+}
+
 /* NB: fence() is defined as a macro in <machine/atomic.h>. */
 
 static __inline void

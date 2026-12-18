@@ -110,6 +110,8 @@ db_show_mdpcpu(struct pcpu *pc)
 	db_printf("mvendorid    = %#lx\n", pc->pc_mvendorid);
 	db_printf("marchid      = %#lx\n", pc->pc_marchid);
 	db_printf("mimpid       = %#lx\n", pc->pc_mimpid);
+	if (pc->pc_idle_wfi != NULL)
+		db_printf("idle_wfi     = %p\n", pc->pc_idle_wfi);
 }
 
 /*

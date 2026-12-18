@@ -179,10 +179,12 @@ cpu_idle(int busy)
 	spinlock_enter();
 	if (!busy)
 		cpu_idleclock();
-	if (!sched_runnable())
-		__asm __volatile(
-		    "fence \n"
-		    "wfi   \n");
+	if (!sched_runnable()) {
+		if (__predict_false(PCPU_GET(idle_wfi) != NULL))
+			PCPU_GET(idle_wfi)();
+		else
+			riscv_wfi();
+	}
 	if (!busy)
 		cpu_activeclock();
 	spinlock_exit();

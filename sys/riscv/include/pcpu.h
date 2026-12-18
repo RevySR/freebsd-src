@@ -50,7 +50,8 @@
 	register_t pc_mvendorid;	/* Vendor ID */			\
 	register_t pc_marchid;		/* Architecture ID */		\
 	register_t pc_mimpid;		/* Implementation ID */		\
-	char __pad[24]			/* Pad to factor of PAGE_SIZE */
+	void (*pc_idle_wfi)(void);					\
+	char __pad[16]			/* Pad to factor of PAGE_SIZE */
 
 #ifdef _KERNEL
 

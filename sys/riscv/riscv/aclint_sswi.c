@@ -51,6 +51,7 @@
 
 #include <machine/bus.h>
 #include <machine/intr.h>
+#include <machine/sbi.h>
 #include <machine/smp.h>
 
 #include <dev/ofw/openfirm.h>
@@ -61,6 +62,9 @@
 
 /* Above sbi_ipi, which registers with priority 0. */
 #define	ACLINT_SSWI_IPI_PRIORITY	10
+
+#define	SSWI_WFI	(1u << 31)
+CTASSERT(INTR_IPI_COUNT <= 31);
 
 struct aclint_sswi_softc {
 	device_t		dev;
@@ -76,6 +80,7 @@ static struct {
 	uint32_t		pending_ipis[MAXCPU];
 	struct intr_irqsrc	isrc;
 	device_t		ipi_dev;
+	bool			active;
 } aclint_sswi;
 
 static struct ofw_compat_data compat_data[] = {
@@ -100,34 +105,78 @@ aclint_sswi_hartid_to_cpu(int hartid)
 	return (-1);
 }
 
+/*
+ * The idle loop runs with interrupts disabled.  If the sender has already
+ * posted an IPI, skip WFI.  Otherwise mark the hart idle in the same word
+ * so a subsequent sender can wake it through SBI.
+ */
+static void
+aclint_sswi_idle(void)
+{
+	uint32_t *pending;
+
+	pending = &aclint_sswi.pending_ipis[PCPU_GET(cpuid)];
+	if (!atomic_cmpset_32(pending, 0, SSWI_WFI))
+		return;
+	riscv_wfi();
+	atomic_clear_32(pending, SSWI_WFI);
+}
+
 static void
 aclint_sswi_pic_ipi_send(device_t dev, struct intr_irqsrc *isrc,
     cpuset_t cpus, u_int ipi)
 {
+	uint32_t *pending;
+	u_long mask;
 	u_int cpu;
 
 	KASSERT(isrc == &aclint_sswi.isrc, ("%s: not the IPI isrc", __func__));
 	KASSERT(ipi < INTR_IPI_COUNT,
 	    ("%s: not a valid IPI: %u", __func__, ipi));
 
+	mask = 0;
+
 	/* Publish the IPI data before setting any pending bits. */
 	atomic_thread_fence_rel();
 	CPU_FOREACH_ISSET(cpu, &cpus) {
-		if (atomic_testandset_32(&aclint_sswi.pending_ipis[cpu], ipi))
+		pending = &aclint_sswi.pending_ipis[cpu];
+		if (atomic_testandset_32(pending, ipi))
 			continue;
-		/* Order this hart's pending bit before its MMIO write. */
+		/* Order the pending bit before the wakeup. */
 		mb();
-		bus_write_4(aclint_sswi.res[cpu], aclint_sswi.reg[cpu], 1);
+		if ((atomic_load_32(pending) & SSWI_WFI) != 0)
+			mask |= 1ul << pcpu_find(cpu)->pc_hart;
+		else
+			bus_write_4(aclint_sswi.res[cpu],
+			    aclint_sswi.reg[cpu], 1);
 	}
+	if (mask != 0)
+		sbi_send_ipi(&mask);
 }
 
 static int
 aclint_sswi_pic_ipi_setup(device_t dev, u_int ipi, struct intr_irqsrc **isrcp)
 {
+	struct pcpu *pc;
+	int cpu;
 
 	KASSERT(ipi < INTR_IPI_COUNT,
 	    ("%s: not a valid IPI: %u", __func__, ipi));
 
+	/*
+	 * Install the idle interlock only when SSWI was selected.  The
+	 * SBI send interface uses a single hart mask based at hart 0.
+	 */
+	if (!aclint_sswi.active) {
+		aclint_sswi.active = true;
+		CPU_FOREACH(cpu) {
+			pc = pcpu_find(cpu);
+			if (pc->pc_mvendorid == MVENDORID_SPACEMIT &&
+			    pc->pc_marchid == MARCHID_SPACEMIT_A100 &&
+			    pc->pc_hart < sizeof(u_long) * NBBY)
+				pc->pc_idle_wfi = aclint_sswi_idle;
+		}
+	}
 	*isrcp = &aclint_sswi.isrc;
 
 	return (0);
@@ -140,6 +189,8 @@ aclint_sswi_intr(void *arg __unused)
 	u_int cpu, ipi;
 	int bit;
 
+	if (!aclint_sswi.active)
+		return (FILTER_STRAY);
 	cpu = PCPU_GET(cpuid);
 
 	/* Clear SSIP and the device before consuming the pending bits. */
@@ -150,6 +201,7 @@ aclint_sswi_intr(void *arg __unused)
 
 	ipi_bitmap = atomic_readandclear_32(&aclint_sswi.pending_ipis[cpu]);
 	atomic_thread_fence_acq();
+	ipi_bitmap &= ~SSWI_WFI;
 	while ((bit = ffs(ipi_bitmap))) {
 		ipi = bit - 1;
 		ipi_bitmap &= ~(1u << ipi);
