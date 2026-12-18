@@ -345,6 +345,10 @@ ufshci_dev_init_uic_power_mode(struct ufshci_controller *ctrlr)
 	/* Set the data lane to max */
 	ctrlr->tx_lanes = ctrlr->max_tx_lanes;
 	ctrlr->rx_lanes = ctrlr->max_rx_lanes;
+	ctrlr->hs_gear = ctrlr->max_rx_hs_gear;
+	if (ctrlr->platform != NULL && ctrlr->platform->prepare_hs != NULL &&
+	    ctrlr->platform->prepare_hs(ctrlr) != 0)
+		return (ENXIO);
 	if (ufshci_uic_send_dme_set(ctrlr, PA_ActiveTxDataLanes,
 		ctrlr->tx_lanes))
 		return (ENXIO);
@@ -368,8 +372,7 @@ ufshci_dev_init_uic_power_mode(struct ufshci_controller *ctrlr)
 		}
 	}
 
-	/* Set HS-GEAR to max gear */
-	ctrlr->hs_gear = ctrlr->max_rx_hs_gear;
+	/* Set the negotiated high-speed gear. */
 	if (ufshci_uic_send_dme_set(ctrlr, PA_TxGear, ctrlr->hs_gear))
 		return (ENXIO);
 	if (ufshci_uic_send_dme_set(ctrlr, PA_RxGear, ctrlr->hs_gear))
@@ -423,6 +426,10 @@ ufshci_dev_init_uic_power_mode(struct ufshci_controller *ctrlr)
 		DL_AFC0ReqTimeOutVal_Default))
 		return (ENXIO);
 
+	if (ctrlr->platform != NULL && ctrlr->platform->pre_power != NULL &&
+	    ctrlr->platform->pre_power(ctrlr) != 0)
+		return (ENXIO);
+
 	/* Set TX/RX PWRMode */
 	ctrlr->tx_rx_power_mode = (fast_mode << rx_bit_shift) | fast_mode;
 	if (ufshci_uic_send_dme_set(ctrlr, PA_PWRMode, ctrlr->tx_rx_power_mode))
@@ -433,6 +440,10 @@ ufshci_dev_init_uic_power_mode(struct ufshci_controller *ctrlr)
 		ufshci_reg_dump(ctrlr);
 		return (ENXIO);
 	}
+
+	if (ctrlr->platform != NULL && ctrlr->platform->post_power != NULL &&
+	    ctrlr->platform->post_power(ctrlr) != 0)
+		return (ENXIO);
 
 	if (ctrlr->quirks & UFSHCI_QUIRK_WAIT_AFTER_POWER_MODE_CHANGE) {
 		/*

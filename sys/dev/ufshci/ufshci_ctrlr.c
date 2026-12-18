@@ -108,7 +108,8 @@ ufshci_ctrlr_start(struct ufshci_controller *ctrlr, bool resetting)
 	}
 
 	/* Initialize Reference Clock */
-	if (ufshci_dev_init_reference_clock(ctrlr) != 0) {
+	if (!(ctrlr->quirks & UFSHCI_QUIRK_PRESERVE_REF_CLK) &&
+	    ufshci_dev_init_reference_clock(ctrlr) != 0) {
 		ufshci_ctrlr_fail(ctrlr);
 		return;
 	}
@@ -294,6 +295,12 @@ ufshci_ctrlr_enable(struct ufshci_controller *ctrlr)
 	if (error)
 		return (error);
 
+	if (ctrlr->platform != NULL && ctrlr->platform->pre_link != NULL) {
+		error = ctrlr->platform->pre_link(ctrlr);
+		if (error != 0)
+			return (error);
+	}
+
 	/* Send DME_LINKSTARTUP command to start the link startup procedure */
 	for (attempt = 0; attempt < UFSHCI_MAX_LINK_STARTUP_ATTEMPTS;
 	    attempt++) {
@@ -318,6 +325,12 @@ ufshci_ctrlr_enable(struct ufshci_controller *ctrlr)
 	if (attempt == UFSHCI_MAX_LINK_STARTUP_ATTEMPTS) {
 		ufshci_printf(ctrlr, "UFS device not found\n");
 		return (ENXIO);
+	}
+
+	if (ctrlr->platform != NULL && ctrlr->platform->post_link != NULL) {
+		error = ctrlr->platform->post_link(ctrlr);
+		if (error != 0)
+			return (error);
 	}
 
 	/* Enable additional interrupts by programming the IE register. */

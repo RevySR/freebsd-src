@@ -57,6 +57,14 @@ MALLOC_DECLARE(M_UFSHCI);
 
 struct ufshci_controller;
 
+struct ufshci_platform_ops {
+	int (*pre_link)(struct ufshci_controller *);
+	int (*post_link)(struct ufshci_controller *);
+	int (*prepare_hs)(struct ufshci_controller *);
+	int (*pre_power)(struct ufshci_controller *);
+	int (*post_power)(struct ufshci_controller *);
+};
+
 struct ufshci_completion_poll_status {
 	struct ufshci_completion cpl;
 	int done;
@@ -330,6 +338,9 @@ struct ufshci_controller {
 #define UFSHCI_QUIRK_BROKEN_LSDBS_MCQS_CAP \
 	256 /* Some controllers have their LSDB and MCQS fields reset to 0. */
 
+#define UFSHCI_QUIRK_PRESERVE_REF_CLK	512
+
+	const struct ufshci_platform_ops *platform;
 	uint32_t ref_clk;
 	uint32_t hs_series;
 
