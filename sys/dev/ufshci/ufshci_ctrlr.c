@@ -172,8 +172,7 @@ ufshci_ctrlr_start(struct ufshci_controller *ctrlr, bool resetting)
 
 	/*
 	 * The device is ready for I/O now, so let the held I/O go out. The
-	 * steps below need I/O to flow: a bus scan and the lookup of the
-	 * well-known LUN that it creates.
+	 * CAM bus scan needs to submit commands through the SIM.
 	 */
 	ctrlr->io_ready = true;
 	ufshci_req_queue_resume(&ctrlr->task_mgmt_req_queue);
@@ -189,11 +188,14 @@ ufshci_ctrlr_start(struct ufshci_controller *ctrlr, bool resetting)
 		return;
 	}
 
-	/* Initialize UFS Power Mode */
-	if (ufshci_dev_init_ufs_power_mode(ctrlr) != 0) {
-		ufshci_ctrlr_fail(ctrlr);
-		return;
-	}
+	/*
+	 * CAM discovers the device WLUN asynchronously.  Let the first
+	 * START STOP UNIT command acquire its pass peripheral on demand.
+	 */
+	ctrlr->ufs_dev.power_mode_supported =
+	    (ctrlr->quirks & UFSHCI_QUIRK_SKIP_WELL_KNOWN_LUNS) == 0 &&
+	    ctrlr->ufs_dev.dev_desc.bNumberWLU != 0;
+	ctrlr->ufs_dev.power_mode = UFSHCI_DEV_PWR_ACTIVE;
 
 	TSEXIT();
 }
@@ -781,16 +783,18 @@ ufshci_ctrlr_suspend(struct ufshci_controller *ctrlr, enum power_stype stype)
 
 	/* TODO: Need to flush the request queue */
 
-	if (ctrlr->ufs_device_wlun_periph) {
-		ctrlr->ufs_dev.power_mode = power_map[stype].dev_pwr;
-		error = ufshci_sim_send_ssu(ctrlr, /*start*/ false,
-		    power_map[stype].ssu_pc, /*immed*/ false);
-		if (error) {
-			ufshci_printf(ctrlr,
-			    "Failed to send SSU in suspend handler\n");
-			return (error);
-		}
+	error = ufshci_sim_send_ssu(ctrlr, /*start*/ false,
+	    power_map[stype].ssu_pc, /*immed*/ false);
+	if (error == ENODEV) {
+		ctrlr->ufs_dev.power_mode_supported = false;
+		return (0);
 	}
+	if (error != 0) {
+		ufshci_printf(ctrlr,
+		    "Failed to send SSU in suspend handler\n");
+		return (error);
+	}
+	ctrlr->ufs_dev.power_mode = power_map[stype].dev_pwr;
 
 	/* Change the link state */
 	error = ufshci_dev_link_state_transition(ctrlr,

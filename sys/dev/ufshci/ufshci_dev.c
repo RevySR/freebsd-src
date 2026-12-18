@@ -495,31 +495,6 @@ ufshci_dev_init_uic_link_state(struct ufshci_controller *ctrlr)
 }
 
 int
-ufshci_dev_init_ufs_power_mode(struct ufshci_controller *ctrlr)
-{
-	ctrlr->ufs_dev.power_mode_supported = false;
-
-	if (ctrlr->quirks & UFSHCI_QUIRK_SKIP_WELL_KNOWN_LUNS)
-		return (0);
-
-	if (ctrlr->ufs_device_wlun_periph == NULL) {
-		/* The returned reference is kept by the cached pointer. */
-		ctrlr->ufs_device_wlun_periph = ufshci_sim_find_periph(ctrlr,
-		    UFSHCI_WLUN_UFS_DEVICE);
-		if (ctrlr->ufs_device_wlun_periph == NULL) {
-			ufshci_printf(ctrlr,
-			    "Well-known LUN `UFS Device (0x50)` not found\n");
-			return (0);
-		}
-	}
-
-	ctrlr->ufs_dev.power_mode_supported = true;
-	ctrlr->ufs_dev.power_mode = UFSHCI_DEV_PWR_ACTIVE;
-
-	return (0);
-}
-
-int
 ufshci_dev_get_descriptor(struct ufshci_controller *ctrlr)
 {
 	struct ufshci_device *device = &ctrlr->ufs_dev;
