@@ -38,5 +38,6 @@ struct syscon_generic_softc {
 };
 
 DECLARE_CLASS(syscon_generic_driver);
+int syscon_generic_attach(device_t dev);
 
 #endif /* DEV_SYSCON_GENERIC_H */

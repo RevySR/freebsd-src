@@ -159,7 +159,7 @@ syscon_generic_probe(device_t dev)
 	return (BUS_PROBE_GENERIC);
 }
 
-static int
+int
 syscon_generic_attach(device_t dev)
 {
 	struct syscon_generic_softc *sc;
