@@ -5,6 +5,27 @@
 device	fdt
 device	sdhci_spacemit
 device	k1_ccu
+device	k3_apmu
+device	k3_timer
+device	k3_pcie
+device	k3_eqos
+device	ufshci
+device	k3_pinctrl
+device	k3_i2c
+device	icee
+device	spacemit_p1
+device	k3_gpio
+device	gpio_rfkill
+device	sdhci_k3
+device	k3_qspi
+device	k3_pdma
+device	k3_spi
+device	k3_i2s
+device	ctf2301
+device	k3_usb
+device	fusb301
+device	pwm
+device	pxa_pwm
 
 makeoptions	MODULES_EXTRA+="dtb/spacemit"
 
