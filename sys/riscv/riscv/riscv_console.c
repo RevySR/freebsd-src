@@ -36,6 +36,7 @@
 #include <sys/kdb.h>
 #include <sys/kernel.h>
 #include <sys/priv.h>
+#include <sys/reboot.h>
 #include <sys/systm.h>
 #include <sys/types.h>
 #include <sys/conf.h>
@@ -169,7 +170,26 @@ riscv_timeout(void *v)
 static void
 riscv_cnprobe(struct consdev *cp)
 {
+	phandle_t node, root;
 
+	/* Avoid consuming characters from the same UART through SBI. */
+	root = OF_finddevice("/");
+	node = -1;
+	if (ofw_bus_node_is_compatible(root, "sophgo,sg2042") ||
+	    ofw_bus_node_is_compatible(root, "spacemit,k3"))
+		node = OF_finddevice("serial0");
+	else if (ofw_bus_node_is_compatible(root, "sophgo,sg2044"))
+		node = OF_finddevice("serial1");
+	if (node > 0 && ofw_bus_node_status_okay(node) &&
+	    (ofw_bus_node_is_compatible(node, "snps,dw-apb-uart") ||
+	    ofw_bus_node_is_compatible(node, "spacemit,k3-uart"))) {
+		/*
+		 * Prefer the UART if it probes successfully.  With multiple
+		 * consoles even a low-priority driver would poll the UART.
+		 */
+		cp->cn_pri = (boothowto & RB_MULTIPLE) != 0 ? CN_DEAD : CN_LOW;
+		return;
+	}
 	cp->cn_pri = CN_NORMAL;
 }
 

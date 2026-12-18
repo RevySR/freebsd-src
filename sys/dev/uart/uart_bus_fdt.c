@@ -70,6 +70,12 @@ uart_fdt_get_clock(phandle_t node, pcell_t *cell)
 	/* clock-frequency is a FreeBSD-only extension. */
 	if ((OF_getencprop(node, "clock-frequency", cell,
 	    sizeof(*cell))) <= 0) {
+		/* The K3 boot console uses the 14.7456 MHz UART clock. */
+		if (ofw_bus_node_is_compatible(node, "spacemit,k3-uart") &&
+		    node == OF_finddevice("serial0")) {
+			*cell = 14745600;
+			return (0);
+		}
 		/* Try to retrieve parent 'bus-frequency' */
 		/* XXX this should go to simple-bus fixup or so */
 		if ((OF_getencprop(OF_parent(node), "bus-frequency", cell,
