@@ -92,6 +92,22 @@ static void		pcib_pcie_dll_timeout(void *arg, int pending);
 static int		pcib_request_feature_default(device_t pcib, device_t dev,
 			    enum pci_feature feature);
 
+static u_int
+pcib_intr_caps(device_t pcib)
+{
+	struct pcib_softc *sc = device_get_softc(pcib);
+	device_t bus;
+	u_int caps;
+
+	bus = device_get_parent(pcib);
+	caps = PCIB_INTR_CAPS(device_get_parent(bus));
+	if (sc->flags & PCIB_DISABLE_MSI)
+		caps &= ~(PCIB_INTR_MSI | PCIB_INTR_MULTI_MSI);
+	if (sc->flags & PCIB_DISABLE_MSIX)
+		caps &= ~PCIB_INTR_MSIX;
+	return (caps);
+}
+
 static device_method_t pcib_methods[] = {
     /* Device interface */
     DEVMETHOD(device_probe,		pcib_probe),
@@ -121,6 +137,7 @@ static device_method_t pcib_methods[] = {
     DEVMETHOD(pcib_maxfuncs,		pcib_ari_maxfuncs),
     DEVMETHOD(pcib_read_config,		pcib_read_config),
     DEVMETHOD(pcib_write_config,	pcib_write_config),
+    DEVMETHOD(pcib_intr_caps,		pcib_intr_caps),
     DEVMETHOD(pcib_route_interrupt,	pcib_route_interrupt),
     DEVMETHOD(pcib_alloc_msi,		pcib_alloc_msi),
     DEVMETHOD(pcib_release_msi,		pcib_release_msi),

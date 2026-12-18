@@ -428,6 +428,14 @@ PCIB_ACCESSOR(bus,		BUS,		uint32_t)
 
 #undef PCIB_ACCESSOR
 
+/* Interrupt delivery modes supported by a path to a PCI host bridge. */
+#define	PCIB_INTR_INTX		0x01
+#define	PCIB_INTR_MSI		0x02
+#define	PCIB_INTR_MULTI_MSI	0x04
+#define	PCIB_INTR_MSIX		0x08
+#define	PCIB_INTR_ALL		(PCIB_INTR_INTX | PCIB_INTR_MSI | \
+				    PCIB_INTR_MULTI_MSI | PCIB_INTR_MSIX)
+
 /*
  * PCI interrupt validation.  Invalid interrupt values such as 0 or 128
  * on i386 or other platforms should be mapped out in the MD pcireadconf

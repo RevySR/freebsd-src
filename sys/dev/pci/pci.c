@@ -1870,7 +1870,8 @@ pci_alloc_msix_method(device_t dev, device_t child, int *count)
 		return (ENXIO);
 
 	/* MSI-X capability present? */
-	if (cfg->msix.msix_location == 0 || !pci_do_msix)
+	if (cfg->msix.msix_location == 0 || !pci_do_msix ||
+	    (PCIB_INTR_CAPS(device_get_parent(dev)) & PCIB_INTR_MSIX) == 0)
 		return (ENODEV);
 
 	/* Make sure the appropriate BARs are mapped. */
@@ -2209,7 +2210,8 @@ pci_msix_count_method(device_t dev, device_t child)
 	struct pcicfg_msix *msix = &dinfo->cfg.msix;
 	uint16_t ctrl;
 
-	if (pci_do_msix && msix->msix_location != 0) {
+	if (pci_do_msix && msix->msix_location != 0 &&
+	    (PCIB_INTR_CAPS(device_get_parent(dev)) & PCIB_INTR_MSIX) != 0) {
 		ctrl = pci_read_config(child, msix->msix_location +
 		    PCIR_MSI_CTRL, 2);
 		return (PCI_MSIX_MSGNUM(ctrl));
@@ -2223,7 +2225,8 @@ pci_msix_pba_bar_method(device_t dev, device_t child)
 	struct pci_devinfo *dinfo = device_get_ivars(child);
 	struct pcicfg_msix *msix = &dinfo->cfg.msix;
 
-	if (pci_do_msix && msix->msix_location != 0)
+	if (pci_do_msix && msix->msix_location != 0 &&
+	    (PCIB_INTR_CAPS(device_get_parent(dev)) & PCIB_INTR_MSIX) != 0)
 		return (msix->msix_pba_bar);
 	return (-1);
 }
@@ -2234,7 +2237,8 @@ pci_msix_table_bar_method(device_t dev, device_t child)
 	struct pci_devinfo *dinfo = device_get_ivars(child);
 	struct pcicfg_msix *msix = &dinfo->cfg.msix;
 
-	if (pci_do_msix && msix->msix_location != 0)
+	if (pci_do_msix && msix->msix_location != 0 &&
+	    (PCIB_INTR_CAPS(device_get_parent(dev)) & PCIB_INTR_MSIX) != 0)
 		return (msix->msix_table_bar);
 	return (-1);
 }
@@ -2662,7 +2666,7 @@ pci_alloc_msi_method(device_t dev, device_t child, int *count)
 	struct pci_devinfo *dinfo = device_get_ivars(child);
 	pcicfgregs *cfg = &dinfo->cfg;
 	struct resource_list_entry *rle;
-	u_int actual, i;
+	u_int actual, caps, i;
 	int error, irqs[32];
 	uint16_t ctrl, msgnum;
 
@@ -2684,7 +2688,9 @@ pci_alloc_msi_method(device_t dev, device_t child, int *count)
 		return (ENXIO);
 
 	/* MSI capability present? */
-	if (cfg->msi.msi_location == 0 || !pci_do_msi)
+	caps = PCIB_INTR_CAPS(device_get_parent(dev));
+	if (cfg->msi.msi_location == 0 || !pci_do_msi ||
+	    (caps & PCIB_INTR_MSI) == 0)
 		return (ENODEV);
 
 	ctrl = pci_read_config(child, cfg->msi.msi_location + PCIR_MSI_CTRL, 2);
@@ -2697,8 +2703,8 @@ pci_alloc_msi_method(device_t dev, device_t child, int *count)
 	/* Don't ask for more than the device supports. */
 	actual = min(*count, msgnum);
 
-	/* Don't ask for more than 32 messages. */
-	actual = min(actual, 32);
+	/* Limit the request to what the path to the host can deliver. */
+	actual = min(actual, (caps & PCIB_INTR_MULTI_MSI) != 0 ? 32 : 1);
 
 	/* MSI requires power of 2 number of messages. */
 	if (!powerof2(actual))
@@ -2837,14 +2843,18 @@ pci_msi_count_method(device_t dev, device_t child)
 {
 	struct pci_devinfo *dinfo = device_get_ivars(child);
 	struct pcicfg_msi *msi = &dinfo->cfg.msi;
+	u_int caps;
 	uint16_t ctrl;
 
-	if (pci_do_msi && msi->msi_location != 0) {
-		ctrl = pci_read_config(child, msi->msi_location + PCIR_MSI_CTRL,
-		    2);
-		return (PCI_MSI_MSGNUM(ctrl));
-	}
-	return (0);
+	if (!pci_do_msi || msi->msi_location == 0)
+		return (0);
+	caps = PCIB_INTR_CAPS(device_get_parent(dev));
+	if ((caps & PCIB_INTR_MSI) == 0)
+		return (0);
+	if ((caps & PCIB_INTR_MULTI_MSI) == 0)
+		return (1);
+	ctrl = pci_read_config(child, msi->msi_location + PCIR_MSI_CTRL, 2);
+	return (PCI_MSI_MSGNUM(ctrl));
 }
 
 /* free pcicfgregs structure and all depending data structures */
@@ -3647,8 +3657,9 @@ pci_assign_interrupt(device_t bus, device_t dev, int force_route)
 	char tunable_name[64];
 	int irq;
 
-	/* Has to have an intpin to have an interrupt. */
-	if (cfg->intpin == 0)
+	/* A firmware line number cannot supply a missing INTx path. */
+	if (cfg->intpin == 0 ||
+	    (PCIB_INTR_CAPS(device_get_parent(bus)) & PCIB_INTR_INTX) == 0)
 		return;
 
 	/* Let the user override the IRQ with a tunable. */
@@ -6239,12 +6250,10 @@ pci_alloc_multi_resource(device_t dev, device_t child, int type, int rid,
 		return (pci_alloc_secbus(dev, child, rid, start, end, count,
 		    flags));
 	case SYS_RES_IRQ:
-		/*
-		 * Can't alloc legacy interrupt once MSI messages have
-		 * been allocated.
-		 */
+		/* RID zero is the legacy interrupt, not an MSI vector. */
 		if (rid == 0 && (cfg->msi.msi_alloc > 0 ||
-		    cfg->msix.msix_alloc > 0))
+		    cfg->msix.msix_alloc > 0 ||
+		    (PCIB_INTR_CAPS(device_get_parent(dev)) & PCIB_INTR_INTX) == 0))
 			return (NULL);
 
 		/*
@@ -6748,6 +6757,8 @@ pci_assign_interrupt_method(device_t dev, device_t child)
 	struct pci_devinfo *dinfo = device_get_ivars(child);
 	pcicfgregs *cfg = &dinfo->cfg;
 
+	if ((PCIB_INTR_CAPS(device_get_parent(dev)) & PCIB_INTR_INTX) == 0)
+		return (PCI_INVALID_IRQ);
 	return (PCIB_ROUTE_INTERRUPT(device_get_parent(dev), child,
 	    cfg->intpin));
 }

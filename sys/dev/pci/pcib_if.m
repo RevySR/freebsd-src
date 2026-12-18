@@ -33,6 +33,12 @@
 INTERFACE pcib;
 
 CODE {
+	static u_int
+	pcib_default_intr_caps(device_t pcib)
+	{
+		return (PCIB_INTR_ALL);
+	}
+
 	static int
 	null_route_interrupt(device_t pcib, device_t dev, int pin)
 	{
@@ -98,6 +104,14 @@ METHOD void write_config {
 	u_int32_t	value;
 	int		width;
 };
+
+#
+# Return supported interrupt delivery modes (PCIB_INTR_*). The default
+# retains the existing behavior for hosts without explicit restrictions.
+#
+METHOD u_int intr_caps {
+	device_t	pcib;
+} DEFAULT pcib_default_intr_caps;
 
 #
 # Route an interrupt.  Returns a value suitable for stuffing into
