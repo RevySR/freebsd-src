@@ -181,6 +181,9 @@ init_secondary(uint64_t hart)
 	pcpup = &__pcpu[cpuid];
 	__asm __volatile("mv tp, %0" :: "r"(pcpup));
 
+	/* Publish the local IDs to the BSP with aps_started below. */
+	sbi_init_hart();
+
 	/* Workaround: make sure wfi doesn't halt the hart */
 	csr_set(sie, SIE_SSIE);
 	csr_set(sip, SIE_SSIE);

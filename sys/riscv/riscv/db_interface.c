@@ -107,6 +107,9 @@ db_show_mdpcpu(struct pcpu *pc)
 	db_printf("curpmap      = %p\n", pc->pc_curpmap);
 	db_printf("pending_ipis = %x\n", pc->pc_pending_ipis);
 	db_printf("hart         = %u\n", pc->pc_hart);
+	db_printf("mvendorid    = %#lx\n", pc->pc_mvendorid);
+	db_printf("marchid      = %#lx\n", pc->pc_marchid);
+	db_printf("mimpid       = %#lx\n", pc->pc_mimpid);
 }
 
 /*

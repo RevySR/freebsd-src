@@ -33,6 +33,7 @@
 #include <sys/kernel.h>
 #include <sys/malloc.h>
 #include <sys/module.h>
+#include <sys/pcpu.h>
 #include <sys/reboot.h>
 
 #include <machine/md_var.h>
@@ -79,22 +80,25 @@ sbi_get_impl_version(void)
 	return (SBI_CALL0(SBI_EXT_ID_BASE, SBI_BASE_GET_IMPL_VERSION));
 }
 
-static struct sbi_ret
-sbi_get_mvendorid(void)
+static register_t
+sbi_read_id(u_int fid)
 {
-	return (SBI_CALL0(SBI_EXT_ID_BASE, SBI_BASE_GET_MVENDORID));
+	struct sbi_ret ret;
+
+	ret = SBI_CALL0(SBI_EXT_ID_BASE, fid);
+	return (ret.error == 0 ? ret.value : 0);
 }
 
-static struct sbi_ret
-sbi_get_marchid(void)
+/* The SBI base extension returns the IDs of the calling hart. */
+void
+sbi_init_hart(void)
 {
-	return (SBI_CALL0(SBI_EXT_ID_BASE, SBI_BASE_GET_MARCHID));
-}
 
-static struct sbi_ret
-sbi_get_mimpid(void)
-{
-	return (SBI_CALL0(SBI_EXT_ID_BASE, SBI_BASE_GET_MIMPID));
+	if (sbi_spec_version == 0)
+		return;
+	PCPU_SET(mvendorid, sbi_read_id(SBI_BASE_GET_MVENDORID));
+	PCPU_SET(marchid, sbi_read_id(SBI_BASE_GET_MARCHID));
+	PCPU_SET(mimpid, sbi_read_id(SBI_BASE_GET_MIMPID));
 }
 
 static void
@@ -306,10 +310,11 @@ sbi_init(void)
 	sbi_impl_id = sbi_get_impl_id().value;
 	sbi_impl_version = sbi_get_impl_version().value;
 
-	/* Set the hardware implementation info. */
-	mvendorid = sbi_get_mvendorid().value;
-	marchid = sbi_get_marchid().value;
-	mimpid = sbi_get_mimpid().value;
+	/* Keep the boot hart IDs for existing machine-wide consumers. */
+	sbi_init_hart();
+	mvendorid = PCPU_GET(mvendorid);
+	marchid = PCPU_GET(marchid);
+	mimpid = PCPU_GET(mimpid);
 
 	/* Probe for legacy replacement extensions. */
 	if (sbi_probe_extension(SBI_EXT_ID_TIME) != 0)

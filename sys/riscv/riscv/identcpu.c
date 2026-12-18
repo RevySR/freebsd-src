@@ -71,7 +71,7 @@ SYSCTL_STRING(_hw, HW_MODEL, model, CTLFLAG_RD | CTLFLAG_CAPRD,
     cpu_model, sizeof(cpu_model),
     "Machine model");
 
-/* Hardware implementation info. These values may be empty. */
+/* Boot hart IDs. These values may be empty. */
 register_t mvendorid;	/* The CPU's JEDEC vendor ID */
 register_t marchid;	/* The architecture ID */
 register_t mimpid;	/* The implementation ID */
@@ -605,9 +605,11 @@ static void
 identify_cpu_ids(u_int cpu, struct cpu_desc *desc)
 {
 	const struct marchid_entry *table = NULL;
+	const struct pcpu *pc;
 	bool found = false;
 	int i;
 
+	pc = pcpu_find(cpu);
 	desc->cpu_mvendor_name = "Unknown";
 	desc->cpu_march_name = "Unknown";
 
@@ -616,25 +618,25 @@ identify_cpu_ids(u_int cpu, struct cpu_desc *desc)
 	 * table for marchid lookup.
 	 */
 	for (i = 0; i < nitems(mvendor_ids); i++) {
-		if (mvendorid == mvendor_ids[i].mvendor_id) {
+		if (pc->pc_mvendorid == mvendor_ids[i].mvendor_id) {
 			desc->cpu_mvendor_name = mvendor_ids[i].mvendor_name;
 			table = mvendor_ids[i].marchid_table;
 			break;
 		}
 	}
 
-	if (marchid == MARCHID_UNIMPL) {
+	if (pc->pc_marchid == MARCHID_UNIMPL) {
 		desc->cpu_march_name = "Unspecified";
 		goto model;
 	}
 
-	if (MARCHID_IS_OPENSOURCE(marchid)) {
+	if (MARCHID_IS_OPENSOURCE(pc->pc_marchid)) {
 		table = global_marchids;
 	} else if (table == NULL)
 		goto model;
 
 	for (i = 0; table[i].march_name != NULL; i++) {
-		if (marchid == table[i].march_id) {
+		if (pc->pc_marchid == table[i].march_id) {
 			desc->cpu_march_name = table[i].march_name;
 			found = true;
 			break;
@@ -690,7 +692,7 @@ handle_thead_quirks(u_int cpu, struct cpu_desc *desc)
 static void
 handle_cpu_quirks(u_int cpu, struct cpu_desc *desc)
 {
-	switch (mvendorid) {
+	switch (pcpu_find(cpu)->pc_mvendorid) {
 	case MVENDORID_THEAD:
 		handle_thead_quirks(cpu, desc);
 		break;
@@ -716,10 +718,11 @@ void
 printcpuinfo(u_int cpu)
 {
 	struct cpu_desc *desc;
-	u_int hart;
+	const struct pcpu *pc, *prev;
 
 	desc = &cpu_desc[cpu];
-	hart = pcpu_find(cpu)->pc_hart;
+	pc = pcpu_find(cpu);
+	prev = cpu == 0 ? NULL : pcpu_find(cpu - 1);
 
 	/* XXX: check this here so we are guaranteed to have console output. */
 	KASSERT(desc->isa_extensions != 0,
@@ -734,11 +737,13 @@ printcpuinfo(u_int cpu)
 
 	/* Always print summary line. */
 	printf("CPU %-3u: Vendor=%s Core=%s (Hart %u)\n", cpu,
-	    desc->cpu_mvendor_name, desc->cpu_march_name, hart);
+	    desc->cpu_mvendor_name, desc->cpu_march_name, pc->pc_hart);
 
-	/* These values are global. */
-	if (cpu == 0)
-		printf("  marchid=%#lx, mimpid=%#lx\n", marchid, mimpid);
+	if (prev == NULL || pc->pc_mvendorid != prev->pc_mvendorid ||
+	    pc->pc_marchid != prev->pc_marchid ||
+	    pc->pc_mimpid != prev->pc_mimpid)
+		printf("  marchid=%#lx, mimpid=%#lx\n", pc->pc_marchid,
+		    pc->pc_mimpid);
 
 	if (SHOULD_PRINT(mmu_caps)) {
 		printf("  MMU: %#b\n", desc->mmu_caps,
