@@ -350,7 +350,10 @@ ENTRY(cpu_switch)
 	call	_C_LABEL(pmap_activate_sw)
 	mv	a1, s1
 
-	/* Release the old thread */
+	/* Publish the saved context before releasing the old thread. */
+#if defined(SMP)
+	fence	rw, w
+#endif
 	sd	s2, TD_LOCK(s0)
 #if defined(SMP)
 	/* Spin if TD_LOCK points to a blocked_lock */
@@ -358,7 +361,13 @@ ENTRY(cpu_switch)
 1:
 	ld	t0, TD_LOCK(a1)
 	beq	t0, s2, 1b
+	/* Acquire the context published by the previous CPU. */
+	fence	r, rw
 #endif
+
+	/* The old stack may be in use on another CPU after the release. */
+	ld	x13, TD_PCB(a1)
+	ld	sp, (PCB_SP)(x13)
 
 	/* Is VS enabled for new thread? */
 	ld	t0, TD_FRAME(a1)
@@ -380,7 +389,6 @@ ENTRY(cpu_switch)
 
 	/* Restore the registers */
 	ld	ra, (PCB_RA)(x13)
-	ld	sp, (PCB_SP)(x13)
 
 	/* s[0-11] */
 	ld	s0, (PCB_S + 0 * 8)(x13)
