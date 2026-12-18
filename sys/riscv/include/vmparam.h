@@ -249,11 +249,12 @@ extern vm_offset_t dmap_max_addr;
 #define	ZERO_REGION_SIZE	(64 * 1024)	/* 64KB */
 
 /*
- * The top of KVA is reserved for early device mappings.
+ * Reserve space at the top of KVA for early device mappings, including
+ * a 32-bit 4K EFI framebuffer and the console UART.
  */
 #define	DEVMAP_MAX_VADDR	VM_MAX_KERNEL_ADDRESS
 #define	DEVMAP_MIN_VADDR	(DEVMAP_MAX_VADDR - PMAP_MAPDEV_EARLY_SIZE)
-#define	PMAP_MAPDEV_EARLY_SIZE	(4 * L2_SIZE)
+#define	PMAP_MAPDEV_EARLY_SIZE	(20 * L2_SIZE)
 
 /*
  * No non-transparent large page support in the pmap.
