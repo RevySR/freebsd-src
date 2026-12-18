@@ -203,13 +203,12 @@ bounce_bus_dma_tag_create(bus_dma_tag_t parent, bus_size_t alignment,
 	} else
 		error = 0;
 
+	CTR4(KTR_BUSDMA, "%s returned tag %p tag flags 0x%x error %d",
+	    __func__, newtag, newtag->common.flags, error);
 	if (error != 0)
 		free(newtag, M_DEVBUF);
 	else
 		*dmat = newtag;
-	CTR4(KTR_BUSDMA, "%s returned tag %p tag flags 0x%x error %d",
-	    __func__, newtag, (newtag != NULL ? newtag->common.flags : 0),
-	    error);
 	return (error);
 }
 
@@ -761,16 +760,6 @@ bounce_bus_dmamap_waitok(bus_dma_tag_t dmat, bus_dmamap_t map,
 	map->callback_arg = callback_arg;
 }
 
-static bus_dma_segment_t *
-bounce_bus_dmamap_complete(bus_dma_tag_t dmat, bus_dmamap_t map,
-    bus_dma_segment_t *segs, int nsegs, int error)
-{
-
-	if (segs == NULL)
-		segs = dmat->segments;
-	return (segs);
-}
-
 /*
  * Release the mapping held by map.
  */
@@ -778,7 +767,20 @@ static void
 bounce_bus_dmamap_unload(bus_dma_tag_t dmat, bus_dmamap_t map)
 {
 	free_bounce_pages(dmat, map);
+	map->pagesneeded = 0;
 	map->sync_count = 0;
+}
+
+static bus_dma_segment_t *
+bounce_bus_dmamap_complete(bus_dma_tag_t dmat, bus_dmamap_t map,
+    bus_dma_segment_t *segs, int nsegs, int error)
+{
+
+	if (error != 0 && error != EINPROGRESS)
+		bounce_bus_dmamap_unload(dmat, map);
+	if (segs == NULL)
+		segs = dmat->segments;
+	return (segs);
 }
 
 static void

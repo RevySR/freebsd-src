@@ -409,7 +409,7 @@ free_bounce_pages(bus_dma_tag_t dmat, bus_dmamap_t map)
 	bool schedule_thread;
 	u_int count;
 
-	if (STAILQ_EMPTY(&map->bpages))
+	if (STAILQ_EMPTY(&map->bpages) && map->pagesreserved == 0)
 		return;
 
 	bz = dmat->bounce_zone;
@@ -434,8 +434,11 @@ free_bounce_pages(bus_dma_tag_t dmat, bus_dmamap_t map)
 
 	mtx_lock(&bounce_lock);
 	STAILQ_CONCAT(&bz->bounce_page_list, &map->bpages);
-	bz->free_bpages += count;
+	/* A failed load can leave reserved pages off the active list. */
+	bz->free_bpages += count + map->pagesreserved;
 	bz->active_bpages -= count;
+	bz->reserved_bpages -= map->pagesreserved;
+	map->pagesreserved = 0;
 	while ((map = STAILQ_FIRST(&bz->bounce_map_waitinglist)) != NULL) {
 		if (reserve_bounce_pages(map->dmat, map, 1) != 0)
 			break;
