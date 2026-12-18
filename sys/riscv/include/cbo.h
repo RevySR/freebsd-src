@@ -44,4 +44,28 @@ riscv_cbo_zero_page(void *page, u_int block)
 		    "cbo.zero (%0); .option pop" :: "r"(p) : "memory");
 }
 
+static __inline void
+riscv_prefetch_read(const void *p)
+{
+
+	__asm __volatile(".option push; .option arch, +zicbop\n"
+	    "prefetch.r 0(%0); .option pop" :: "r"(p) : "memory");
+}
+
+static __inline void
+riscv_prefetch_write(void *p)
+{
+
+	__asm __volatile(".option push; .option arch, +zicbop\n"
+	    "prefetch.w 0(%0); .option pop" :: "r"(p) : "memory");
+}
+
+static __inline void
+riscv_prefetch_instruction(vm_offset_t va)
+{
+
+	__asm __volatile(".option push; .option arch, +zicbop\n"
+	    "prefetch.i 0(%0); .option pop" :: "r"(va) : "memory");
+}
+
 #endif	/* _RISCV_CBO_H_ */

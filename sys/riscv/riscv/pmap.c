@@ -367,6 +367,10 @@ static __inline void
 pagecopy(void *s, void *d)
 {
 
+	if (riscv_cbop_block_size != 0) {
+		riscv_prefetch_read(s);
+		riscv_prefetch_write(d);
+	}
 	memcpy(d, s, PAGE_SIZE);
 }
 
@@ -5448,6 +5452,8 @@ pmap_sync_icache(pmap_t pmap, vm_offset_t va, vm_size_t sz)
 	mask = all_harts;
 	CPU_CLR(PCPU_GET(hart), &mask);
 	fence_i();
+	if (pmap == kernel_pmap && sz != 0 && riscv_cbop_block_size != 0)
+		riscv_prefetch_instruction(va);
 	if (!CPU_EMPTY(&mask) && smp_started) {
 		fence();
 #ifdef SMP
