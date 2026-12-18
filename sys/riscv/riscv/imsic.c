@@ -60,6 +60,8 @@
 #define	IMSIC_EIP(n)		(0x80 + ((n / 64) * 2))
 #define	IMSIC_EIE(n)		(0xC0 + ((n / 64) * 2))
 
+#define	IMSIC_IPI		1	/* Per-hart supervisor IPI identity */
+#define	IMSIC_IPI_PRIORITY	20	/* Prefer IMSIC over ACLINT SSWI. */
 #define	IMSIC_MAX_MSI		2048	/* Max MSI ID per core (per spec). */
 BITSET_DEFINE(msiset, IMSIC_MAX_MSI);
 #define	IMSIC_FILL(p)		BIT_FILL(IMSIC_MAX_MSI, p)
@@ -94,6 +96,10 @@ struct imsic_irq {
 };
 
 struct imsic_pcpu {
+#ifdef SMP
+	bus_size_t file_offset;
+	uint32_t pending_ipis;
+#endif
 	struct mtx lock;
 	struct msiset allocated_msis;
 	struct imsic_irq *irqs[IMSIC_MAX_MSI];
@@ -104,7 +110,12 @@ struct imsic_softc {
 	device_t dev;
 	struct intr_pic *pic;
 	struct resource *mem_res;
+#ifdef SMP
+	struct imsic_irq ipi;
+	bool ipi_active;
+#endif
 	struct resource *irq_res;
+	void *irq_cookie;
 	struct imsic_pcpu *pcpu_data;
 	struct imsic_msi_config msi_config;
 	cpuset_t target_cpus;
@@ -112,23 +123,16 @@ struct imsic_softc {
 	int ndev;
 };
 
+#ifdef SMP
+bool riscv_imsic_ipi;
+#endif
+
 static inline void
 imsic_csr_write(int reg, uint64_t val)
 {
 
 	csr_write(siselect, reg);
 	csr_write(sireg, val);
-}
-
-static inline uint64_t
-imsic_csr_read(int reg)
-{
-	uint64_t val;
-
-	csr_write(siselect, reg);
-	val = csr_read(sireg);
-
-	return (val);
 }
 
 static inline uint32_t
@@ -192,6 +196,23 @@ imsic_intr(void *arg)
 
 	while ((msi = csr_swap(stopei, 0))) {
 		msi >>= 16;
+		if (msi >= IMSIC_MAX_MSI)
+			return (FILTER_STRAY);
+#ifdef SMP
+		if (msi == IMSIC_IPI && sc->ipi_active) {
+			uint32_t pending;
+			int bit;
+
+			fence();
+			pending = atomic_readandclear_32(
+			    &sc->pcpu_data[cpu].pending_ipis);
+			while ((bit = ffs(pending)) != 0) {
+				pending &= ~(1U << (bit - 1));
+				intr_ipi_dispatch(bit - 1);
+			}
+			continue;
+		}
+#endif
 
 		aplic_irq = sc->pcpu_data[cpu].aplic_irq[msi];
 		if (aplic_irq) {
@@ -202,7 +223,7 @@ imsic_intr(void *arg)
 		/* This IRQ is handled by IMSIC. */
 		irq = sc->pcpu_data[cpu].irqs[msi];
 		tf = curthread->td_intr_frame;
-		if (intr_isrc_dispatch(&irq->isrc, tf) != 0) {
+		if (irq == NULL || intr_isrc_dispatch(&irq->isrc, tf) != 0) {
 			device_printf(sc->dev, "Stray irq %lu detected\n", msi);
 			return (FILTER_STRAY);
 		}
@@ -211,24 +232,27 @@ imsic_intr(void *arg)
 	return (FILTER_HANDLED);
 }
 
+/* Keep the indirect register selection local to this update. */
 static inline void
 imsic_enable_interrupt(int irq)
 {
-	uint64_t reg;
+	register_t s;
 
-	reg = imsic_csr_read(IMSIC_EIE(irq));
-	reg |= (0x1UL << (irq % 64));
-	imsic_csr_write(IMSIC_EIE(irq), reg);
+	s = intr_disable();
+	csr_write(siselect, IMSIC_EIE(irq));
+	csr_set(sireg, 1UL << (irq % 64));
+	intr_restore(s);
 }
 
 static inline void
 imsic_disable_interrupt(int irq)
 {
-	uint64_t reg;
+	register_t s;
 
-	reg = imsic_csr_read(IMSIC_EIE(irq));
-	reg &= ~(0x1UL << (irq % 64));
-	imsic_csr_write(IMSIC_EIE(irq), reg);
+	s = intr_disable();
+	csr_write(siselect, IMSIC_EIE(irq));
+	csr_clear(sireg, 1UL << (irq % 64));
+	intr_restore(s);
 }
 
 #ifdef SMP
@@ -260,18 +284,22 @@ imsic_enable_irq(device_t dev, int cpu, int irq)
 	struct smp_action act;
 	cpuset_t cpus;
 #endif
+
+	/* The target check and the CSR update must run on the same hart. */
+	critical_enter();
 	if (cpu == PCPU_GET(cpuid)) {
 		imsic_enable_interrupt(irq);
-	} else {
-#ifdef SMP
-		CPU_ZERO(&cpus);
-		CPU_SET(cpu, &cpus);
-		act.irq = irq;
-		smp_rendezvous_cpus(cpus, NULL, smp_imsic_enable_interrupt,
-		    NULL, &act);
-#endif
+		critical_exit();
+		return (0);
 	}
-
+	critical_exit();
+#ifdef SMP
+	CPU_ZERO(&cpus);
+	CPU_SET(cpu, &cpus);
+	act.irq = irq;
+	smp_rendezvous_cpus(cpus, NULL, smp_imsic_enable_interrupt,
+	    NULL, &act);
+#endif
 	return (0);
 }
 
@@ -282,18 +310,22 @@ imsic_disable_irq(device_t dev, int cpu, int irq)
 	struct smp_action act;
 	cpuset_t cpus;
 #endif
+
+	/* The target check and the CSR update must run on the same hart. */
+	critical_enter();
 	if (cpu == PCPU_GET(cpuid)) {
 		imsic_disable_interrupt(irq);
-	} else {
-#ifdef SMP
-		CPU_ZERO(&cpus);
-		CPU_SET(cpu, &cpus);
-		act.irq = irq;
-		smp_rendezvous_cpus(cpus, NULL, smp_imsic_disable_interrupt,
-		    NULL, &act);
-#endif
+		critical_exit();
+		return (0);
 	}
-
+	critical_exit();
+#ifdef SMP
+	CPU_ZERO(&cpus);
+	CPU_SET(cpu, &cpus);
+	act.irq = irq;
+	smp_rendezvous_cpus(cpus, NULL, smp_imsic_disable_interrupt,
+	    NULL, &act);
+#endif
 	return (0);
 }
 
@@ -318,6 +350,8 @@ imsic_nr_parent_irqs(device_t dev)
 
 	nintr = OF_getencprop_alloc_multi(node, "interrupts-extended",
 	    sizeof(uint32_t), (void **)&cells);
+	if (nintr > 0 && (nintr & 1) != 0)
+		goto fail;
 	if (nintr < 0) {
 		device_printf(dev, "interrupts-extended property not found.\n");
 		goto out;
@@ -343,6 +377,10 @@ imsic_nr_parent_irqs(device_t dev)
 			continue;
 		}
 
+#ifdef SMP
+		/* The order in interrupts-extended selects the interrupt file. */
+		sc->pcpu_data[cpu].file_offset = i / 2;
+#endif
 		CPU_SET(cpu, &sc->target_cpus);
 		sc->nr_parent_irqs += 1;
 	}
@@ -411,6 +449,78 @@ imsic_parse_fdt_msi_config(device_t dev)
 	return (error);
 }
 
+#ifdef SMP
+static void
+imsic_register_ipi(struct imsic_softc *sc)
+{
+	struct imsic_pcpu *pc;
+	bus_size_t stride;
+	int cpu, rid;
+
+	/* A single register range must cover every online supervisor file. */
+	if (sc->msi_config.hhxw != 0 || sc->msi_config.lhxs > 6 ||
+	    !CPU_EQUAL(&sc->target_cpus, &all_cpus))
+		return;
+	stride = PAGE_SIZE << sc->msi_config.lhxs;
+	rid = 0;
+	sc->mem_res = bus_alloc_resource_any(sc->dev, SYS_RES_MEMORY, &rid,
+	    RF_ACTIVE);
+	if (sc->mem_res == NULL)
+		return;
+	CPU_FOREACH(cpu) {
+		pc = &sc->pcpu_data[cpu];
+		if (pc->file_offset >= rman_get_size(sc->mem_res) / stride)
+			goto fail;
+		pc->file_offset *= stride;
+	}
+	sc->ipi.msi = IMSIC_IPI;
+	if (intr_isrc_register(&sc->ipi.isrc, sc->dev, INTR_ISRCF_IPI,
+	    "%s,ipi", device_get_nameunit(sc->dev)) != 0)
+		goto fail;
+	if (intr_ipi_pic_register(sc->dev, IMSIC_IPI_PRIORITY) != 0) {
+		intr_isrc_deregister(&sc->ipi.isrc);
+		goto fail;
+	}
+	CPU_FOREACH(cpu)
+		IMSIC_CLR(IMSIC_IPI, &sc->pcpu_data[cpu].allocated_msis);
+	return;
+
+fail:
+	bus_release_resource(sc->dev, SYS_RES_MEMORY, rid, sc->mem_res);
+	sc->mem_res = NULL;
+}
+
+static int
+imsic_ipi_setup(device_t dev, u_int ipi, struct intr_irqsrc **isrcp)
+{
+	struct imsic_softc *sc = device_get_softc(dev);
+
+	CTASSERT(INTR_IPI_COUNT <= 32);
+	*isrcp = &sc->ipi.isrc;
+	sc->ipi_active = true;
+	riscv_imsic_ipi = true;
+	return (0);
+}
+
+static void
+imsic_ipi_send(device_t dev, struct intr_irqsrc *isrc, cpuset_t cpus,
+    u_int ipi)
+{
+	struct imsic_softc *sc = device_get_softc(dev);
+	struct imsic_pcpu *pc;
+	int cpu;
+
+	MPASS(isrc == &sc->ipi.isrc && ipi < INTR_IPI_COUNT);
+	CPU_FOREACH_ISSET(cpu, &cpus) {
+		pc = &sc->pcpu_data[cpu];
+		atomic_set_32(&pc->pending_ipis, 1U << ipi);
+		/* Publish the pending mask before the SETIPNUM write. */
+		fence();
+		bus_write_4(sc->mem_res, pc->file_offset, IMSIC_IPI);
+	}
+}
+#endif
+
 static int
 imsic_probe(device_t dev)
 {
@@ -436,8 +546,9 @@ imsic_attach(device_t dev)
 	phandle_t node;
 	phandle_t xref;
 	int i, irq, error, rid;
+	u_int id;
 	phandle_t iparent;
-	pcell_t cell;
+	pcell_t cell, num_ids;
 	device_t root_dev;
 	phandle_t root_node;
 
@@ -468,13 +579,19 @@ imsic_attach(device_t dev)
 	/* Receive all interrupts */
 	imsic_csr_write(IMSIC_EITHRESHOLD, ITHRESHOLD_DIS);
 
-	/* Per cpu MSI IDs. */
+	/* Only IDs advertised by the interrupt controller are usable. */
+	if (OF_getencprop(node, "riscv,num-ids", &num_ids, sizeof(num_ids)) !=
+	    sizeof(num_ids))
+		num_ids = IMSIC_MAX_MSI - 1;
+
 	CPU_FOREACH(i) {
 		mtx_init(&sc->pcpu_data[i].lock, "imsic-pcpu-lock",
 		    NULL, MTX_SPIN);
 		IMSIC_FILL(&sc->pcpu_data[i].allocated_msis);
 		/* MSI ID 0 is not a valid MSI. */
 		IMSIC_CLR(0, &sc->pcpu_data[i].allocated_msis);
+		for (id = IMSIC_MAX_MSI - 1; id > num_ids; id--)
+			IMSIC_CLR(id, &sc->pcpu_data[i].allocated_msis);
 	}
 
 	xref = OF_xref_from_node(node);
@@ -507,12 +624,16 @@ imsic_attach(device_t dev)
 
 	/* Setup IRQ handler. */
 	error = bus_setup_intr(dev, sc->irq_res, INTR_TYPE_CLK | INTR_MPSAFE,
-	    imsic_intr, NULL, sc, (void **)&sc);
+	    imsic_intr, NULL, sc, &sc->irq_cookie);
 	if (error != 0) {
 		device_printf(dev, "Unable to setup IRQ resource\n");
 		return (ENXIO);
 	}
 
+#ifdef SMP
+	if (ofw_bus_is_compatible(dev, "spacemit,k3-imsics"))
+		imsic_register_ipi(sc);
+#endif
 	OF_device_register_xref(xref, dev);
 
 	return (0);
@@ -634,8 +755,7 @@ imsic_pic_disable_intr(device_t dev, struct intr_irqsrc *isrc)
 
 	src = ISRC_TO_IRQ(isrc);
 
-	/* Disable the interrupt source */
-	imsic_disable_interrupt(src->msi);
+	imsic_disable_irq(dev, src->cpuid, src->msi);
 }
 
 static void
@@ -644,35 +764,25 @@ imsic_pic_enable_intr(device_t dev, struct intr_irqsrc *isrc)
 	struct imsic_irq *src;
 
 	src = ISRC_TO_IRQ(isrc);
-
-	/* Enable the interrupt source */
-	imsic_enable_interrupt(src->msi);
-}
-
-static void
-imsic_pic_pre_ithread(device_t dev, struct intr_irqsrc *isrc)
-{
-	struct imsic_irq *src;
-
-	src = ISRC_TO_IRQ(isrc);
-
-	imsic_disable_irq(dev, src->cpuid, src->msi);
-}
-
-static void
-imsic_pic_post_ithread(device_t dev, struct intr_irqsrc *isrc)
-{
-	struct imsic_irq *src;
-
-	src = ISRC_TO_IRQ(isrc);
-
 	imsic_enable_irq(dev, src->cpuid, src->msi);
+}
+
+/*
+ * STOPEI has already claimed the edge.  Keep the MSI enabled while the
+ * interrupt thread runs so that the next edge can schedule it again.
+ * Wired sources are handled by the child interrupt controller.
+ */
+static void
+imsic_pic_eoi(device_t dev, struct intr_irqsrc *isrc)
+{
+
 }
 
 #ifdef SMP
 static void
 imsic_pic_init_secondary(device_t dev, uint32_t rootnum)
 {
+	struct imsic_softc *sc = device_get_softc(dev);
 
 	/*
 	 * Enable interrupt delivery by interrupt file. APLIC will forward the
@@ -682,6 +792,8 @@ imsic_pic_init_secondary(device_t dev, uint32_t rootnum)
 
 	/* Receive all interrupts */
 	imsic_csr_write(IMSIC_EITHRESHOLD, ITHRESHOLD_DIS);
+	if (sc->ipi_active)
+		imsic_enable_interrupt(IMSIC_IPI);
 }
 #endif
 
@@ -786,10 +898,12 @@ static device_method_t imsic_methods[] = {
 
 	DEVMETHOD(pic_disable_intr,	imsic_pic_disable_intr),
 	DEVMETHOD(pic_enable_intr,	imsic_pic_enable_intr),
-	DEVMETHOD(pic_pre_ithread,	imsic_pic_pre_ithread),
-	DEVMETHOD(pic_post_ithread,	imsic_pic_post_ithread),
-	DEVMETHOD(pic_post_filter,	imsic_pic_post_ithread),
+	DEVMETHOD(pic_pre_ithread,	imsic_pic_eoi),
+	DEVMETHOD(pic_post_ithread,	imsic_pic_eoi),
+	DEVMETHOD(pic_post_filter,	imsic_pic_eoi),
 #ifdef SMP
+	DEVMETHOD(pic_ipi_send,		imsic_ipi_send),
+	DEVMETHOD(pic_ipi_setup,		imsic_ipi_setup),
 	DEVMETHOD(pic_init_secondary,	imsic_pic_init_secondary),
 #endif
 

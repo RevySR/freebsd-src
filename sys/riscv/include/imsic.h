@@ -26,6 +26,10 @@
 #ifndef _MACHINE_IMSIC_H_
 #define _MACHINE_IMSIC_H_
 
+#ifdef SMP
+extern bool riscv_imsic_ipi;
+#endif
+
 int imsic_alloc_aplic_msi(device_t dev, int cpu, int aplic_irq, int *msi);
 
 #endif /* !_MACHINE_IMSIC_H_ */
