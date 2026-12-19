@@ -1114,7 +1114,12 @@
 #define RTW89_PCI_TXWD_PAGE_SIZE	128
 #define RTW89_PCI_ADDRINFO_MAX		4
 /* +40 for rtw89_rxdesc_long_v2; +4 for rtw89_pci_rxbd_info */
+#if defined(__FreeBSD__) && defined(__riscv)
+/* Map the whole final cache line of this single-segment RX buffer. */
+#define RTW89_PCI_RX_BUF_SIZE		ALIGN(11454 + 40 + 4, CACHE_LINE_SIZE)
+#else
 #define RTW89_PCI_RX_BUF_SIZE		(11454 + 40 + 4)
+#endif
 
 #define RTW89_PCI_POLL_BDRAM_RST_CNT	100
 #define RTW89_PCI_MULTITAG		8
