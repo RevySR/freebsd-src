@@ -88,6 +88,9 @@ rtlbt_hci_command(struct libusb_device_handle *hdl, struct rtlbt_hci_cmd *cmd,
 			return (ret);
 		}
 
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (*transferred < (int)sizeof(struct rtlbt_hci_evhdr))
+			continue;
 		switch (((struct rtlbt_hci_event *)event)->header.event) {
 		case NG_HCI_EVENT_COMMAND_COMPL:
 			if (*transferred <
