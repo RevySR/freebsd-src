@@ -92,6 +92,7 @@
 
 /* Leave room for ETHER_ALIGN and round down to a whole 128-bit beat. */
 #define	RX_BUF_SIZE		rounddown2(MCLBYTES - ETHER_ALIGN, 16)
+#define	EQOS_RXCSUM		(IFCAP_RXCSUM | IFCAP_RXCSUM_IPV6)
 #define	RX_DESC_COUNT		EQOS_DMA_DESC_COUNT
 #define	RX_DESC_SIZE		(RX_DESC_COUNT * DESC_ALIGN)
 #define	RX_NEXT(n)		(((n) + 1) % RX_DESC_COUNT)
@@ -452,6 +453,52 @@ eqos_setup_rxdesc(struct eqos_queue *q, int index, bus_addr_t paddr)
 	    BUS_DMASYNC_PREREAD | BUS_DMASYNC_PREWRITE);
 }
 
+static uint32_t
+eqos_rx_csum_config(uint32_t config, int caps)
+{
+
+	if ((caps & EQOS_RXCSUM) != 0)
+		return (config | GMAC_MAC_CONFIGURATION_IPC);
+	return (config & ~GMAC_MAC_CONFIGURATION_IPC);
+}
+
+static void
+eqos_rx_csum(struct eqos_softc *sc, const struct eqos_dma_desc *desc,
+    struct mbuf *m, int caps)
+{
+	uint32_t status, protocol;
+
+	if ((le32toh(desc->des3) & EQOS_RDES3_RDES1_VALID) == 0)
+		return;
+	status = le32toh(desc->des1);
+	if ((status & (EQOS_RDES1_CSUM_BYPASS |
+	    EQOS_RDES1_IP_HEADER_ERROR)) != 0)
+		return;
+	switch (status & (EQOS_RDES1_IPV4 | EQOS_RDES1_IPV6)) {
+	case EQOS_RDES1_IPV4:
+		if ((caps & IFCAP_RXCSUM) == 0)
+			return;
+		m->m_pkthdr.csum_flags |= CSUM_IP_CHECKED | CSUM_IP_VALID;
+		sc->rx_ipv4_checksums++;
+		break;
+	case EQOS_RDES1_IPV6:
+		if ((caps & IFCAP_RXCSUM_IPV6) == 0)
+			return;
+		break;
+	default:
+		return;
+	}
+
+	/* Leave unrecognized or failed checksums to the network stack. */
+	protocol = status & EQOS_RDES1_PAYLOAD_MASK;
+	if ((status & EQOS_RDES1_IP_PAYLOAD_ERROR) != 0 ||
+	    (protocol != EQOS_RDES1_TCP && protocol != EQOS_RDES1_UDP))
+		return;
+	m->m_pkthdr.csum_flags |= CSUM_DATA_VALID | CSUM_PSEUDO_HDR;
+	m->m_pkthdr.csum_data = 0xffff;
+	sc->rx_transport_checksums++;
+}
+
 static int
 eqos_setup_rxbuf(struct eqos_queue *q, int index, struct mbuf *m)
 {
@@ -474,11 +521,16 @@ eqos_setup_rxbuf(struct eqos_queue *q, int index, struct mbuf *m)
 	KASSERT(nsegs == 1 && seg.ds_len >= RX_BUF_SIZE,
 	    ("invalid EQOS RX mapping"));
 	if (slot->mbuf != NULL) {
+		int caps = if_getcapenable(q->sc->ifp);
+
 		/*
 		 * Read the completion before returning the descriptor to DMA.
 		 * Leave the original mbuf untouched if the new mapping fails.
 		 */
-		if ((if_getcapenable(q->sc->ifp) & IFCAP_HWRXTSTMP) != 0)
+		if ((caps & EQOS_RXCSUM) != 0)
+			eqos_rx_csum(q->sc, &q->rx.desc_ring[index],
+			    slot->mbuf, caps);
+		if ((caps & IFCAP_HWRXTSTMP) != 0)
 			eqos_ptp_rx(q, index, slot->mbuf);
 		bus_dmamap_unload(q->rx.buf_tag, slot->map);
 	}
@@ -721,6 +773,9 @@ eqos_init_queue(struct eqos_queue *q)
 	/* A single store-and-forward queue also needs a full frame. */
 	if (sc->txfifo != 0)
 		mtl_tx_val |= (sc->txfifo - 1) << GMAC_MTL_TQS_SHIFT;
+	/* Pass checksum failures to software for validation. */
+	if ((if_getcapabilities(sc->ifp) & EQOS_RXCSUM) != 0)
+		mtl_rx_val |= GMAC_MTL_RXQ0_OPERATION_MODE_DIS_TCP_EF;
 	if (sc->rxfifo != 0)
 		mtl_rx_val |= (sc->rxfifo - 1) << GMAC_MTL_RQS_SHIFT;
 	if (sc->nqueues > 1)
@@ -810,6 +865,8 @@ eqos_init(void *if_softc)
 
 	/* Enable transmitter and receiver */
 	val = RD4(sc, GMAC_MAC_CONFIGURATION);
+	if ((if_getcapabilities(ifp) & EQOS_RXCSUM) != 0)
+		val = eqos_rx_csum_config(val, if_getcapenable(ifp));
 	val |= GMAC_MAC_CONFIGURATION_BE;
 	val |= GMAC_MAC_CONFIGURATION_JD;
 	val |= GMAC_MAC_CONFIGURATION_JE;
@@ -1014,6 +1071,17 @@ eqos_rx_sysctls(struct eqos_softc *sc)
 	struct sysctl_oid *node;
 
 	ctx = device_get_sysctl_ctx(sc->dev);
+	if ((if_getcapabilities(sc->ifp) & EQOS_RXCSUM) != 0) {
+		SYSCTL_ADD_U64(ctx,
+		    SYSCTL_CHILDREN(device_get_sysctl_tree(sc->dev)), OID_AUTO,
+		    "rx_ipv4_checksums", CTLFLAG_RD, &sc->rx_ipv4_checksums,
+		    0, "IPv4 checksums verified by the MAC");
+		SYSCTL_ADD_U64(ctx,
+		    SYSCTL_CHILDREN(device_get_sysctl_tree(sc->dev)), OID_AUTO,
+		    "rx_transport_checksums", CTLFLAG_RD,
+		    &sc->rx_transport_checksums, 0,
+		    "TCP and UDP checksums verified by the MAC");
+	}
 	node = SYSCTL_ADD_NODE(ctx,
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(sc->dev)), OID_AUTO,
 	    "rx_errors", CTLFLAG_RD | CTLFLAG_MPSAFE, NULL,
@@ -1316,6 +1384,14 @@ eqos_ioctl(if_t ifp, u_long cmd, caddr_t data)
 		    (if_getdrvflags(ifp) & IFF_DRV_RUNNING) != 0)
 			error = eqos_ptp_enable_rx(sc,
 			    (mask & IFCAP_HWRXTSTMP) != 0);
+		if (error == 0 && ((mask ^ if_getcapenable(ifp)) &
+		    EQOS_RXCSUM) != 0 &&
+		    (if_getdrvflags(ifp) & IFF_DRV_RUNNING) != 0) {
+			uint32_t conf = RD4(sc, GMAC_MAC_CONFIGURATION);
+
+			WR4(sc, GMAC_MAC_CONFIGURATION,
+			    eqos_rx_csum_config(conf, mask));
+		}
 		if (error == 0) {
 			if_setcapenable(ifp, mask);
 			eqos_hwassist(ifp);
@@ -1683,6 +1759,8 @@ eqos_attach(device_t dev)
 	if_setsendqlen(ifp, TX_DESC_COUNT - 1);
 	if_setsendqready(ifp);
 	if_setcapabilities(ifp, IFCAP_VLAN_MTU);
+	if ((sc->hw_feature[0] & GMAC_HW_FEATURE0_RXCOESEL) != 0)
+		if_setcapabilitiesbit(ifp, EQOS_RXCSUM, 0);
 	if (sc->tso) {
 		if_setcapabilitiesbit(ifp, IFCAP_TXCSUM | IFCAP_TXCSUM_IPV6 |
 		    IFCAP_TSO, 0);

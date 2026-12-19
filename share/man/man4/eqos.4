@@ -17,6 +17,16 @@ The
 driver supports DesignWare Ethernet Quality-of-Service controllers.
 It uses the device tree to identify the controller and its PHY.
 The available features depend on the MAC and its platform resources.
+.Ss Receive checksums
+On controllers with receive checksum offload,
+.Cm rxcsum
+and
+.Cm rxcsum6
+control IPv4 and IPv6 checksum handling independently.
+The driver uses the hardware result for IPv4 headers and TCP and UDP
+payloads when the descriptor reports a successful check.
+The network stack checks packets for which hardware validation failed
+or was bypassed.
 .Ss Hardware timestamps
 On controllers with a supported PTP reference clock and timestamp unit,
 .Nm
@@ -80,6 +90,16 @@ Number of outgoing packets captured with a hardware timestamp.
 Number of outgoing packets for which the driver requested a timestamp
 and fell back to software capture time.
 .El
+The read-only variables
+.Va rx_ipv4_checksums
+and
+.Va rx_transport_checksums
+count hardware checks accepted by the driver.
+They are present on controllers with receive checksum offload.
+The
+.Va rx_errors
+node groups receive errors by cause.
+A frame may have more than one error indication.
 .Sh EXAMPLES
 Enable receive and transmit timestamps on the first interface.
 .Bd -literal -offset indent

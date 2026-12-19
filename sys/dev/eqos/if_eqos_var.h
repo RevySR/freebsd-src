@@ -146,6 +146,8 @@ struct eqos_softc {
 	struct callout		callout;
 
 	struct eqos_rx_errors	rx_errors;
+	uint64_t		rx_ipv4_checksums;
+	uint64_t		rx_transport_checksums;
 	struct eqos_queue	*queues;
 	u_int			nqueues;
 	uint32_t		txfifo;
