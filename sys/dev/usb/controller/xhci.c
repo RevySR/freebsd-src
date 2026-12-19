@@ -401,7 +401,8 @@ xhci_start_controller(struct xhci_softc *sc)
 
 	usb_bus_mem_flush_all(&sc->sc_bus, &xhci_iterate_hw_softc);
 
-	/* Go! */
+	/* The new command ring is ready. */
+	sc->sc_host_failed = 0;
 	XWRITE4(sc, oper, XHCI_USBCMD, XHCI_CMD_RS |
 	    XHCI_CMD_INTE | XHCI_CMD_HSEE);
 
@@ -1276,6 +1277,19 @@ xhci_interrupt_poll(struct xhci_softc *sc)
 	return (retval);
 }
 
+/* A failed command ring cannot service further endpoint teardown. */
+static void
+xhci_host_failed(struct xhci_softc *sc)
+{
+
+	USB_BUS_LOCK_ASSERT(&sc->sc_bus, MA_OWNED);
+	if (sc->sc_host_failed || sc->sc_bus.reset_msg[0].hdr.pm_callback == NULL)
+		return;
+	sc->sc_host_failed = 1;
+	cv_signal(&sc->sc_cmd_cv);
+	usb_bus_reset_async_locked(&sc->sc_bus);
+}
+
 static usb_error_t
 xhci_do_command(struct xhci_softc *sc, struct xhci_trb *trb, 
     uint16_t timeout_ms)
@@ -1301,6 +1315,10 @@ xhci_do_command(struct xhci_softc *sc, struct xhci_trb *trb,
 
 	USB_BUS_LOCK(&sc->sc_bus);
 retry:
+	if (sc->sc_host_failed) {
+		err = USB_ERR_IOERROR;
+		goto done;
+	}
 	i = sc->sc_command_idx;
 	j = sc->sc_command_ccs;
 
@@ -1360,6 +1378,10 @@ retry:
 
 	err = cv_timedwait(&sc->sc_cmd_cv, &sc->sc_bus.bus_mtx,
 	    USB_MS_TO_TICKS(timeout_ms));
+	if (sc->sc_host_failed) {
+		err = USB_ERR_IOERROR;
+		goto done;
+	}
 
 	/*
 	 * In some error cases event interrupts are not generated.
@@ -1401,9 +1423,12 @@ retry:
 			}
 		} else {
 			DPRINTF("Controller reset!\n");
-			usb_bus_reset_async_locked(&sc->sc_bus);
+			xhci_host_failed(sc);
 		}
 		err = USB_ERR_TIMEOUT;
+	}
+done:
+	if (err != 0) {
 		trb->dwTrb2 = 0;
 		trb->dwTrb3 = 0;
 	} else {
@@ -1791,6 +1816,9 @@ xhci_interrupt(struct xhci_softc *sc)
 
 	/* check for event(s) */
 	xhci_interrupt_poll(sc);
+
+	if (status != UINT32_MAX && (status & (XHCI_STS_HSE | XHCI_STS_HCE)))
+		xhci_host_failed(sc);
 
 	if (status & (XHCI_STS_PCD | XHCI_STS_HCH |
 	    XHCI_STS_HSE | XHCI_STS_HCE)) {
@@ -3198,6 +3226,10 @@ xhci_transfer_insert(struct usb_xfer *xfer)
 		return (0);
 	}
 
+	/* The bus reset may be waiting for enumeration to finish. */
+	if (XHCI_BUS2SC(xfer->xroot->bus)->sc_host_failed)
+		return (USB_ERR_CANCELLED);
+
 	pepext = xhci_get_endpoint_ext(xfer->xroot->udev,
 	    xfer->endpoint->edesc);
 
@@ -3434,7 +3466,10 @@ xhci_device_generic_start(struct usb_xfer *xfer)
 	DPRINTF("\n");
 
 	/* try to insert xfer on HW queue */
-	xhci_transfer_insert(xfer);
+	if (xhci_transfer_insert(xfer) == USB_ERR_CANCELLED) {
+		xfer->error = USB_ERR_CANCELLED;
+		return;
+	}
 
 	/* try to multi buffer */
 	xhci_device_generic_multi_enter(xfer->endpoint,
@@ -4443,7 +4478,10 @@ restart:
 
 	TAILQ_FOREACH(xfer, &sc->sc_bus.intr_q.head, wait_entry) {
 		/* try to insert xfer on HW queue */
-		xhci_transfer_insert(xfer);
+		if (xhci_transfer_insert(xfer) == USB_ERR_CANCELLED) {
+			xhci_device_done(xfer, USB_ERR_CANCELLED);
+			goto restart;
+		}
 
 		/* try to multi buffer */
 		xhci_device_generic_multi_enter(xfer->endpoint,

@@ -570,6 +570,7 @@ struct xhci_softc {
 	uint8_t			sc_command_ccs;
 	/* number of XHCI device slots */
 	uint8_t			sc_noslot;
+	uint8_t			sc_host_failed;
 	/* Enhanced SuperSpeed speed IDs of the controller, see XHCI_PSIV_BIT */
 	uint16_t		sc_ss_psiv;
 	/* xHCI interface version, see XHCI_HCIVERSION_* */
