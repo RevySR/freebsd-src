@@ -63,6 +63,7 @@ struct ufshci_platform_ops {
 	int (*prepare_hs)(struct ufshci_controller *);
 	int (*pre_power)(struct ufshci_controller *);
 	int (*post_power)(struct ufshci_controller *);
+	int (*pre_hibernate)(struct ufshci_controller *);
 };
 
 struct ufshci_completion_poll_status {
@@ -193,6 +194,9 @@ struct ufshci_hw_queue {
 	TAILQ_HEAD(, ufshci_tracker) outstanding_tr;
 	/* I/O held back while the queue is in recovery (qlock). */
 	STAILQ_HEAD(, ufshci_request) queued_req;
+	/* Power transitions may issue their own START STOP UNIT (qlock). */
+	bool power_paused;
+	void *power_ccb;
 
 	/*
 	 * A Request List using the single doorbell method uses a dedicated
@@ -505,6 +509,7 @@ void ufshci_dev_enable_auto_hibernate(struct ufshci_controller *ctrlr);
 void ufshci_dev_init_auto_hibernate(struct ufshci_controller *ctrlr);
 int ufshci_dev_init_uic_power_mode(struct ufshci_controller *ctrlr);
 void ufshci_dev_init_uic_link_state(struct ufshci_controller *ctrlr);
+u_int ufshci_dev_ref_clk_wait(struct ufshci_controller *ctrlr);
 int ufshci_dev_get_descriptor(struct ufshci_controller *ctrlr);
 int ufshci_dev_config_write_booster(struct ufshci_controller *ctrlr);
 int ufshci_dev_get_current_power_mode(struct ufshci_controller *ctrlr,
@@ -537,6 +542,8 @@ int ufshci_utr_req_queue_enable(struct ufshci_controller *ctrlr);
 void ufshci_req_queue_stop_watchdog(struct ufshci_req_queue *req_queue);
 void ufshci_req_queue_complete_aborted_hwq(struct ufshci_hw_queue *hwq);
 void ufshci_req_queue_resume(struct ufshci_req_queue *req_queue);
+int ufshci_req_queue_power_pause(struct ufshci_req_queue *req_queue);
+void ufshci_req_queue_power_resume(struct ufshci_req_queue *req_queue);
 void ufshci_req_queue_submit_queued(struct ufshci_hw_queue *hwq);
 void ufshci_req_queue_fail(struct ufshci_controller *ctrlr,
     struct ufshci_req_queue *req_queue);

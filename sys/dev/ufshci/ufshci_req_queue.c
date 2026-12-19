@@ -150,6 +150,41 @@ ufshci_req_queue_resume(struct ufshci_req_queue *req_queue)
 }
 
 /*
+ * Only an idle transfer queue can enter a power transition.  Hold new
+ * normal I/O until the device and the link are both active again.
+ */
+int
+ufshci_req_queue_power_pause(struct ufshci_req_queue *req_queue)
+{
+	struct ufshci_hw_queue *hwq;
+	int error;
+
+	hwq = req_queue->qops.get_hw_queue(req_queue);
+	mtx_lock(&hwq->qlock);
+	error = EBUSY;
+	if (req_queue->ctrlr->io_ready && !req_queue->ctrlr->is_failed &&
+	    !hwq->power_paused && TAILQ_EMPTY(&hwq->outstanding_tr) &&
+	    STAILQ_EMPTY(&hwq->queued_req)) {
+		hwq->power_paused = true;
+		error = 0;
+	}
+	mtx_unlock(&hwq->qlock);
+	return (error);
+}
+
+void
+ufshci_req_queue_power_resume(struct ufshci_req_queue *req_queue)
+{
+	struct ufshci_hw_queue *hwq;
+
+	hwq = req_queue->qops.get_hw_queue(req_queue);
+	mtx_lock(&hwq->qlock);
+	hwq->power_paused = false;
+	ufshci_req_queue_submit_queued(hwq);
+	mtx_unlock(&hwq->qlock);
+}
+
+/*
  * Stop the watchdog of the hardware queue. The trackers stay in
  * place, so a reset that is still running can finish with them.
  */
@@ -948,6 +983,15 @@ _ufshci_req_queue_submit_request(struct ufshci_req_queue *req_queue,
 	if (req_queue->ctrlr->is_failed)
 		return (ENXIO);
 
+	if (hwq->power_paused && req_queue->ctrlr->io_ready &&
+	    (hwq->power_ccb == NULL ||
+	    req->cb_arg != hwq->power_ccb)) {
+		if (req->is_admin)
+			return (EBUSY);
+		STAILQ_INSERT_TAIL(&hwq->queued_req, req, stailq);
+		return (0);
+	}
+
 	/*
 	 * The controller is not ready for I/O: a reset was asked for, or
 	 * the bring-up has not finished. Hold the I/O until it is. Admin
@@ -1013,7 +1057,8 @@ ufshci_req_queue_submit_queued(struct ufshci_hw_queue *hwq)
 		 * A reset can start while this runs. The submit would then put
 		 * each request back at the tail, and this loop would never end.
 		 */
-		if (!req_queue->ctrlr->io_ready || req_queue->ctrlr->is_failed)
+		if (hwq->power_paused || !req_queue->ctrlr->io_ready ||
+		    req_queue->ctrlr->is_failed)
 			break;
 		/* Probe for an I/O slot first, so a full queue stays quiet. */
 		if (req_queue->qops.reserve_slot(req_queue, &tr, false) != 0)

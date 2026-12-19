@@ -252,6 +252,9 @@ ufshci_sysctl_initialize_ctrlr(struct ufshci_controller *ctrlr)
 	SYSCTL_ADD_UINT(ctrlr_ctx, ctrlr_list, OID_AUTO, "power_mode",
 	    CTLFLAG_RD, &dev->power_mode, 0, "Current device power mode");
 
+	SYSCTL_ADD_UINT(ctrlr_ctx, ctrlr_list, OID_AUTO, "link_state",
+	    CTLFLAG_RD, &dev->link_state, 0, "Current UIC link state");
+
 	SYSCTL_ADD_UINT(ctrlr_ctx, ctrlr_list, OID_AUTO, "tx_rx_power_mode",
 	    CTLFLAG_RD, &ctrlr->tx_rx_power_mode, 0,
 	    "Current TX/RX PA_PWRMode value");

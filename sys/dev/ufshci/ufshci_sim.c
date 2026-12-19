@@ -604,6 +604,8 @@ ufshci_sim_send_ssu(struct ufshci_controller *ctrlr, bool start,
     uint8_t power_condition, bool immed)
 {
 	struct cam_periph *periph = ctrlr->ufs_device_wlun_periph;
+	struct ufshci_req_queue *q = &ctrlr->transfer_req_queue;
+	struct ufshci_hw_queue *hwq;
 	union ccb *ccb;
 	int err;
 
@@ -652,7 +654,15 @@ ufshci_sim_send_ssu(struct ufshci_controller *ctrlr, bool start,
 
 	ccb->ccb_h.flags |= CAM_DIR_NONE | CAM_DEV_QFRZDIS;
 
+	/* Allow only our own request through a paused transfer queue. */
+	hwq = q->qops.get_hw_queue(q);
+	mtx_lock(&hwq->qlock);
+	hwq->power_ccb = ccb;
+	mtx_unlock(&hwq->qlock);
 	err = cam_periph_runccb(ccb, NULL, 0, SF_RETRY_UA, NULL);
+	mtx_lock(&hwq->qlock);
+	hwq->power_ccb = NULL;
+	mtx_unlock(&hwq->qlock);
 
 	xpt_release_ccb(ccb);
 

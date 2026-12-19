@@ -826,11 +826,29 @@ ufshci_dev_get_current_power_mode(struct ufshci_controller *ctrlr,
 	return (0);
 }
 
+/* bRefClkGatingWaitTime is specified in microseconds since UFS 3.0. */
+u_int
+ufshci_dev_ref_clk_wait(struct ufshci_controller *ctrlr)
+{
+	uint64_t value;
+
+	if (be16toh(ctrlr->ufs_dev.dev_desc.wSpecVersion) >= 0x0300 &&
+	    ufshci_dev_read_attribute(ctrlr, UFSHCI_ATTR_B_REF_CLK_GATING_WAIT_TIME,
+	    0, 0, &value) == 0 && value != 0 && value <= UINT8_MAX)
+		return ((u_int)value);
+	return (UINT8_MAX);
+}
+
 static int
 ufshci_dev_hibernate_enter(struct ufshci_controller *ctrlr)
 {
 	int error;
 
+	if (ctrlr->platform != NULL && ctrlr->platform->pre_hibernate != NULL) {
+		error = ctrlr->platform->pre_hibernate(ctrlr);
+		if (error != 0)
+			return (error);
+	}
 	error = ufshci_uic_send_dme_hibernate_enter(ctrlr);
 	if (error)
 		return (error);
