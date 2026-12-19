@@ -380,8 +380,17 @@ xhci_start_controller(struct xhci_softc *sc)
 
 	DPRINTF("ERSTBA(0)=0x%016llx\n", (unsigned long long)addr);
 
-	XWRITE4(sc, runt, XHCI_ERSTBA_LO(0), (uint32_t)addr);
-	XWRITE4(sc, runt, XHCI_ERSTBA_HI(0), (uint32_t)(addr >> 32));
+	if ((sc->sc_quirks & XHCI_QUIRK_ERSTBA_HI_LO) != 0) {
+		/* DWC3 can fetch the table as soon as ERSTBA_LO is written. */
+		XWRITE4(sc, runt, XHCI_ERSTBA_HI(0), (uint32_t)(addr >> 32));
+		bus_space_barrier(sc->sc_io_tag, sc->sc_io_hdl,
+		    sc->sc_runt_off + XHCI_ERSTBA_LO(0), sizeof(addr),
+		    BUS_SPACE_BARRIER_WRITE);
+		XWRITE4(sc, runt, XHCI_ERSTBA_LO(0), (uint32_t)addr);
+	} else {
+		XWRITE4(sc, runt, XHCI_ERSTBA_LO(0), (uint32_t)addr);
+		XWRITE4(sc, runt, XHCI_ERSTBA_HI(0), (uint32_t)(addr >> 32));
+	}
 
 	/* set up interrupter registers */
 	temp = XREAD4(sc, runt, XHCI_IMAN(0));
