@@ -12,4 +12,5 @@ riscv/spacemit/k3_pinctrl.c	optional k3_pinctrl fdt_pinctrl clk syscon fdt
 riscv/spacemit/k3_gpio.c	optional k3_gpio clk gpio fdt_pinctrl fdt
 riscv/spacemit/k3_i2c.c		optional k3_i2c fdt_pinctrl clk hwreset iicbus fdt
 riscv/spacemit/k3_phy.c		optional k3_usb phy syscon fdt | k3_pcie phy syscon fdt
+riscv/spacemit/k3_combophy.c	optional k3_usb phy syscon fdt | k3_pcie phy syscon fdt
 riscv/spacemit/k3_timer.c	optional k3_timer clk hwreset fdt
