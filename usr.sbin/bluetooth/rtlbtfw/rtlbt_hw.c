@@ -255,7 +255,8 @@ rtlbt_load_fwfile(struct libusb_device_handle *hdl,
 		    &transferred,
 		    RTLBT_HCI_CMD_TIMEOUT);
 		if (ret < 0) {
-			rtlbt_err("download fw command failed (%d)", errno);
+			rtlbt_err("firmware fragment %d of %d failed: %s",
+			    i + 1, frag_num, libusb_strerror(ret));
 			goto out;
 		}
 		if (transferred != sizeof(evt_buf)) {
