@@ -186,6 +186,11 @@
 
 /* RTL8211F */
 #define	RGEPHY_F_EPAGSR		0x1F	/* Extension page select register */
+#define	RGEPHY_F_PAGE_RGMII	0x0d08
+#define	RGEPHY_F_TXCR		0x11
+#define	RGEPHY_F_TXCR_DELAY	0x0100
+#define	RGEPHY_F_RXCR		0x15
+#define	RGEPHY_F_RXCR_DELAY	0x0008
 
 /* RTL8211F */
 #define	RGEPHY_F_MMD_DEV_7	0x07

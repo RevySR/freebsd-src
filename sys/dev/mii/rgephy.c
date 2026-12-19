@@ -555,6 +555,22 @@ rgephy_reset(struct mii_softc *sc)
 	mii_phy_reset(sc);
 	DELAY(1000);
 	rgephy_load_dspcode(sc);
+
+	/* A pin reset restores the RTL8211F strap delays. */
+	if ((sc->mii_mpd_rev == RGEPHY_8211F ||
+	    sc->mii_mpd_rev == RGEPHY_8211FVD) &&
+	    (sc->mii_flags & (MIIF_RX_DELAY | MIIF_TX_DELAY)) != 0) {
+		PHY_WRITE(sc, RGEPHY_F_EPAGSR, RGEPHY_F_PAGE_RGMII);
+		if (sc->mii_flags & MIIF_TX_DELAY)
+			PHY_SETBIT(sc, RGEPHY_F_TXCR, RGEPHY_F_TXCR_DELAY);
+		else
+			PHY_CLRBIT(sc, RGEPHY_F_TXCR, RGEPHY_F_TXCR_DELAY);
+		if (sc->mii_flags & MIIF_RX_DELAY)
+			PHY_SETBIT(sc, RGEPHY_F_RXCR, RGEPHY_F_RXCR_DELAY);
+		else
+			PHY_CLRBIT(sc, RGEPHY_F_RXCR, RGEPHY_F_RXCR_DELAY);
+		PHY_WRITE(sc, RGEPHY_F_EPAGSR, 0);
+	}
 }
 
 static void
