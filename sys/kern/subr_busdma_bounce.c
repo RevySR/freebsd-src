@@ -47,6 +47,7 @@
 
 #include <sys/kthread.h>
 #include <sys/sched.h>
+#include <sys/taskqueue.h>
 
 struct bounce_page {
 	char		*vaddr;		/* kva of bounce buffer */
@@ -81,6 +82,7 @@ struct bounce_zone {
 	bus_addr_t	lowaddr;
 	char		zoneid[8];
 	char		lowaddrid[20];
+	struct task	sysctl_task;
 	struct sysctl_ctx_list sysctl_tree;
 	struct sysctl_oid *sysctl_tree_top;
 };
@@ -163,46 +165,10 @@ addr_needs_bounce(bus_dma_tag_t dmat, bus_addr_t paddr)
 	return (false);
 }
 
-static int
-alloc_bounce_zone(bus_dma_tag_t dmat)
+static void
+bounce_zone_sysctls(void *arg, int pending __unused)
 {
-	struct bounce_zone *bz;
-	bool start_thread;
-
-	/* Check to see if we already have a suitable zone */
-	STAILQ_FOREACH(bz, &bounce_zone_list, links) {
-		if ((dmat_alignment(dmat) <= bz->alignment) &&
-#ifdef dmat_domain
-		    dmat_domain(dmat) == bz->domain &&
-#endif
-		    (dmat_lowaddr(dmat) >= bz->lowaddr)) {
-			dmat->bounce_zone = bz;
-			return (0);
-		}
-	}
-
-	if ((bz = (struct bounce_zone *)malloc(sizeof(*bz), M_BUSDMA,
-	    M_NOWAIT | M_ZERO)) == NULL)
-		return (ENOMEM);
-
-	STAILQ_INIT(&bz->bounce_page_list);
-	STAILQ_INIT(&bz->bounce_map_waitinglist);
-	bz->free_bpages = 0;
-	bz->reserved_bpages = 0;
-	bz->active_bpages = 0;
-	bz->lowaddr = dmat_lowaddr(dmat);
-	bz->alignment = MAX(dmat_alignment(dmat), PAGE_SIZE);
-	bz->map_count = 0;
-#ifdef dmat_domain
-	bz->domain = dmat_domain(dmat);
-#endif
-	snprintf(bz->zoneid, sizeof(bz->zoneid), "zone%d", busdma_zonecount);
-	busdma_zonecount++;
-	snprintf(bz->lowaddrid, sizeof(bz->lowaddrid), "%#jx",
-	    (uintmax_t)bz->lowaddr);
-	start_thread = STAILQ_EMPTY(&bounce_zone_list);
-	STAILQ_INSERT_TAIL(&bounce_zone_list, bz, links);
-	dmat->bounce_zone = bz;
+	struct bounce_zone *bz = arg;
 
 	sysctl_ctx_init(&bz->sysctl_tree);
 	bz->sysctl_tree_top = SYSCTL_ADD_NODE(&bz->sysctl_tree,
@@ -210,7 +176,7 @@ alloc_bounce_zone(bus_dma_tag_t dmat)
 	    CTLFLAG_RD | CTLFLAG_MPSAFE, 0, "");
 	if (bz->sysctl_tree_top == NULL) {
 		sysctl_ctx_free(&bz->sysctl_tree);
-		return (0);	/* XXX error code? */
+		return;
 	}
 
 	SYSCTL_ADD_INT(busdma_sysctl_tree(bz),
@@ -253,6 +219,64 @@ alloc_bounce_zone(bus_dma_tag_t dmat)
 	    SYSCTL_CHILDREN(busdma_sysctl_tree_top(bz)), OID_AUTO,
 	    "total_deferred_time", CTLFLAG_RD, &bz->total_deferred_time,
 	    "Cumulative time busdma requests are deferred (us)");
+}
+
+static int
+alloc_bounce_zone(bus_dma_tag_t dmat)
+{
+	struct bounce_zone *bz;
+	bool start_thread;
+
+	/* Serialize the lookup and publication of new zones. */
+	mtx_lock(&bounce_lock);
+	STAILQ_FOREACH(bz, &bounce_zone_list, links) {
+		if ((dmat_alignment(dmat) <= bz->alignment) &&
+#ifdef dmat_domain
+		    dmat_domain(dmat) == bz->domain &&
+#endif
+		    (dmat_lowaddr(dmat) >= bz->lowaddr)) {
+			dmat->bounce_zone = bz;
+			mtx_unlock(&bounce_lock);
+			return (0);
+		}
+	}
+
+	if ((bz = (struct bounce_zone *)malloc(sizeof(*bz), M_BUSDMA,
+	    M_NOWAIT | M_ZERO)) == NULL) {
+		mtx_unlock(&bounce_lock);
+		return (ENOMEM);
+	}
+
+	STAILQ_INIT(&bz->bounce_page_list);
+	STAILQ_INIT(&bz->bounce_map_waitinglist);
+	bz->free_bpages = 0;
+	bz->reserved_bpages = 0;
+	bz->active_bpages = 0;
+	bz->lowaddr = dmat_lowaddr(dmat);
+	bz->alignment = MAX(dmat_alignment(dmat), PAGE_SIZE);
+	bz->map_count = 0;
+#ifdef dmat_domain
+	bz->domain = dmat_domain(dmat);
+#endif
+	snprintf(bz->zoneid, sizeof(bz->zoneid), "zone%d", busdma_zonecount);
+	busdma_zonecount++;
+	snprintf(bz->lowaddrid, sizeof(bz->lowaddrid), "%#jx",
+	    (uintmax_t)bz->lowaddr);
+	start_thread = STAILQ_EMPTY(&bounce_zone_list);
+	STAILQ_INSERT_TAIL(&bounce_zone_list, bz, links);
+	dmat->bounce_zone = bz;
+	mtx_unlock(&bounce_lock);
+
+	/*
+	 * Drivers can create DMA maps under a mutex.  Registering the
+	 * sysctls takes a sleepable lock, and zones live for the lifetime
+	 * of the kernel.  Early boot can precede taskqueue initialization.
+	 */
+	if (taskqueue_thread != NULL) {
+		TASK_INIT(&bz->sysctl_task, 0, bounce_zone_sysctls, bz);
+		taskqueue_enqueue(taskqueue_thread, &bz->sysctl_task);
+	} else
+		bounce_zone_sysctls(bz, 0);
 	if (start_thread) {
 		if (kproc_create(busdma_thread, NULL, NULL, 0, 0, "busdma") !=
 		    0)
