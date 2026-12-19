@@ -991,17 +991,17 @@ gpioc_poll(struct cdev *dev, int events, struct thread *td)
 		return (revents);
 	}
 
+	/* Serialize the empty check and selrecord() with event delivery. */
+	mtx_lock(&priv->mtx);
 	if (SLIST_EMPTY(&priv->pins)) {
 		revents = POLLHUP;
-		return (revents);
-	}
-
-	if (events & (POLLIN | POLLRDNORM)) {
+	} else if (events & (POLLIN | POLLRDNORM)) {
 		if (priv->evidx_head != priv->evidx_tail)
 			revents |= events & (POLLIN | POLLRDNORM);
 		else
 			selrecord(td, &priv->selinfo);
 	}
+	mtx_unlock(&priv->mtx);
 
 	return (revents);
 }
