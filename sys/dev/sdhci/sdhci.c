@@ -31,6 +31,7 @@
 #include <sys/bus.h>
 #include <sys/callout.h>
 #include <sys/conf.h>
+#include <sys/endian.h>
 #include <sys/kernel.h>
 #include <sys/kobj.h>
 #include <sys/libkern.h>
@@ -309,6 +310,7 @@ sdhci_dumpcaps_buf(struct sdhci_slot *slot, struct sbuf *s)
 	    (host_caps & MMC_CAP_DRIVER_TYPE_A) ? "A" : "",
 	    (host_caps & MMC_CAP_DRIVER_TYPE_C) ? "C" : "",
 	    (host_caps & MMC_CAP_DRIVER_TYPE_D) ? "D" : "",
+	    slot->use_adma64 ? "ADMA2-64" :
 	    (slot->opt & SDHCI_HAVE_DMA) ? "DMA" : "PIO",
 	    (slot->opt & SDHCI_SLOT_EMBEDDED) ? "embedded" :
 	    (slot->opt & SDHCI_NON_REMOVABLE) ? "non-removable" :
@@ -384,10 +386,8 @@ sdhci_tuning_intmask(const struct sdhci_slot *slot)
 }
 
 static void
-sdhci_init(struct sdhci_slot *slot)
+sdhci_init_interrupts(struct sdhci_slot *slot)
 {
-
-	SDHCI_RESET(slot->bus, slot, SDHCI_RESET_ALL);
 
 	/* Enable interrupts. */
 	slot->intmask = SDHCI_INT_BUS_POWER | SDHCI_INT_DATA_END_BIT |
@@ -397,6 +397,14 @@ sdhci_init(struct sdhci_slot *slot)
 	    SDHCI_INT_DMA_END | SDHCI_INT_DATA_END | SDHCI_INT_RESPONSE |
 	    SDHCI_INT_ACMD12ERR;
 
+	if (slot->use_adma64) {
+		slot->hostctrl &= ~SDHCI_CTRL_DMA_MASK;
+		slot->hostctrl |= SDHCI_CTRL_ADMA264;
+		WR1(slot, SDHCI_HOST_CONTROL, slot->hostctrl);
+		slot->intmask &= ~(SDHCI_INT_DMA_END | SDHCI_INT_DATA_AVAIL |
+		    SDHCI_INT_SPACE_AVAIL);
+		slot->intmask |= SDHCI_INT_ADMAERR;
+	}
 	if (!(slot->quirks & SDHCI_QUIRK_POLL_CARD_PRESENT) &&
 	    !(slot->opt & SDHCI_NON_REMOVABLE)) {
 		slot->intmask |= SDHCI_INT_CARD_REMOVE | SDHCI_INT_CARD_INSERT;
@@ -404,6 +412,14 @@ sdhci_init(struct sdhci_slot *slot)
 
 	WR4(slot, SDHCI_INT_ENABLE, slot->intmask);
 	WR4(slot, SDHCI_SIGNAL_ENABLE, slot->intmask);
+}
+
+static void
+sdhci_init(struct sdhci_slot *slot)
+{
+
+	SDHCI_RESET(slot->bus, slot, SDHCI_RESET_ALL);
+	sdhci_init_interrupts(slot);
 }
 
 static void
@@ -794,6 +810,269 @@ sdhci_card_poll(void *arg)
 	    sdhci_card_poll, slot);
 }
 
+/* SDHCI v3 64-bit ADMA2 descriptors have a 12-byte stride. */
+struct sdhci_adma2_desc {
+	uint16_t attr;
+	uint16_t len;
+	uint32_t lo;
+	uint32_t hi;
+};
+CTASSERT(sizeof(struct sdhci_adma2_desc) == 12);
+
+#define	ADMA2_VALID	0x01
+#define	ADMA2_END	0x02
+#define	ADMA2_TRANSFER	0x20
+/* Avoid the special zero length encoding for 64 KiB. */
+#define	ADMA2_MAXLEN	(127 * MMC_SECTOR_SIZE)
+
+struct sdhci_adma {
+	bus_dma_tag_t tag;
+	bus_dmamap_t map;
+	struct sdhci_adma2_desc *table;
+	bus_addr_t address;
+	int capacity;
+	int error;
+	bool loaded;
+	bool active;
+	bool recovering;
+	bool read;
+	bool high;
+	uint32_t transfers;
+	uint32_t high_transfers;
+	uint32_t failures;
+};
+
+static void
+sdhci_adma_table(void *arg, bus_dma_segment_t *segs, int nsegs, int error)
+{
+	struct sdhci_adma *adma = arg;
+
+	adma->error = error;
+	if (error != 0)
+		return;
+	adma->loaded = true;
+	if (nsegs != 1 || (segs[0].ds_addr & 7) != 0) {
+		adma->error = EINVAL;
+		return;
+	}
+	adma->address = segs[0].ds_addr;
+}
+
+static int
+sdhci_adma_alloc(struct sdhci_slot *slot)
+{
+	struct sdhci_adma *adma;
+	bus_dma_tag_t parent;
+	bus_size_t size;
+	int error;
+
+	parent = bus_get_dma_tag(slot->bus);
+	/* A page-aligned boundary needs no extra descriptor per page. */
+	if (slot->adma_boundary != 0 && (slot->adma_boundary < PAGE_SIZE ||
+	    !powerof2(slot->adma_boundary)))
+		return (EINVAL);
+	adma = malloc(sizeof(*adma), M_DEVBUF, M_WAITOK | M_ZERO);
+	adma->capacity = howmany(maxphys, PAGE_SIZE) +
+	    howmany(maxphys, ADMA2_MAXLEN) + 1;
+	size = adma->capacity * sizeof(*adma->table);
+	error = bus_dma_tag_create(parent, 8, 0, BUS_SPACE_MAXADDR,
+	    BUS_SPACE_MAXADDR, NULL, NULL, size, 1, size, 0, NULL, NULL,
+	    &adma->tag);
+	if (error != 0)
+		goto fail;
+	error = bus_dmamem_alloc(adma->tag, (void **)&adma->table,
+	    BUS_DMA_WAITOK | BUS_DMA_ZERO, &adma->map);
+	if (error != 0)
+		goto destroy_table;
+	error = bus_dmamap_load(adma->tag, adma->map, adma->table, size,
+	    sdhci_adma_table, adma, BUS_DMA_NOWAIT);
+	if (error == 0)
+		error = adma->error;
+	if (error != 0)
+		goto free_table;
+
+	error = bus_dma_tag_create(parent, 4, slot->adma_boundary,
+	    BUS_SPACE_MAXADDR, BUS_SPACE_MAXADDR, NULL, NULL, maxphys,
+	    adma->capacity, MIN(maxphys, ADMA2_MAXLEN), BUS_DMA_ALLOCNOW,
+	    NULL, NULL, &slot->dmatag);
+	if (error != 0)
+		goto free_table;
+	error = bus_dmamap_create(slot->dmatag, 0, &slot->dmamap);
+	if (error != 0) {
+		bus_dma_tag_destroy(slot->dmatag);
+		goto free_table;
+	}
+	slot->adma = adma;
+	return (0);
+
+free_table:
+	if (adma->loaded)
+		bus_dmamap_unload(adma->tag, adma->map);
+	bus_dmamem_free(adma->tag, adma->table, adma->map);
+destroy_table:
+	bus_dma_tag_destroy(adma->tag);
+fail:
+	free(adma, M_DEVBUF);
+	return (error);
+}
+
+static void
+sdhci_adma_free(struct sdhci_slot *slot)
+{
+	struct sdhci_adma *adma = slot->adma;
+
+	MPASS(!adma->active);
+	bus_dmamap_destroy(slot->dmatag, slot->dmamap);
+	bus_dma_tag_destroy(slot->dmatag);
+	bus_dmamap_unload(adma->tag, adma->map);
+	bus_dmamem_free(adma->tag, adma->table, adma->map);
+	bus_dma_tag_destroy(adma->tag);
+	free(adma, M_DEVBUF);
+	slot->adma = NULL;
+}
+
+static void
+sdhci_adma_map(void *arg, bus_dma_segment_t *segs, int nsegs, int error)
+{
+	struct sdhci_adma *adma = arg;
+	struct sdhci_adma2_desc *desc;
+	uint64_t addr;
+	int i;
+
+	adma->error = error;
+	if (error != 0)
+		return;
+	adma->loaded = true;
+	if (nsegs == 0 || nsegs > adma->capacity) {
+		adma->error = EFBIG;
+		return;
+	}
+	adma->high = false;
+	for (i = 0; i < nsegs; i++) {
+		addr = segs[i].ds_addr;
+		if ((addr & 3) != 0 || segs[i].ds_len == 0 ||
+		    segs[i].ds_len > ADMA2_MAXLEN || (segs[i].ds_len & 3) != 0) {
+			adma->error = EINVAL;
+			return;
+		}
+		desc = &adma->table[i];
+		desc->attr = htole16(ADMA2_VALID | ADMA2_TRANSFER |
+		    (i == nsegs - 1 ? ADMA2_END : 0));
+		desc->len = htole16(segs[i].ds_len);
+		desc->lo = htole32((uint32_t)addr);
+		desc->hi = htole32(addr >> 32);
+		if ((addr >> 32) != 0)
+			adma->high = true;
+	}
+}
+
+static int
+sdhci_adma_start(struct sdhci_slot *slot, const struct mmc_data *data)
+{
+	struct sdhci_adma *adma = slot->adma;
+	int error;
+
+	MPASS(!adma->active);
+	if (data->len == 0 || data->len > maxphys || (data->len & 3) != 0)
+		return (EINVAL);
+#ifdef MMCCAM
+	if (data->flags & MMC_DATA_BLOCK_SIZE) {
+		if (data->block_size == 0 || data->block_size > 4095 ||
+		    data->block_count > UINT16_MAX ||
+		    data->block_size * data->block_count != data->len)
+			return (EINVAL);
+	} else
+#endif
+	if (data->len > MMC_SECTOR_SIZE &&
+	    (data->len % MMC_SECTOR_SIZE != 0 ||
+	    data->len / MMC_SECTOR_SIZE > UINT16_MAX))
+		return (EINVAL);
+	adma->loaded = false;
+	adma->error = EIO;
+	error = bus_dmamap_load(slot->dmatag, slot->dmamap, data->data,
+	    data->len, sdhci_adma_map, adma, BUS_DMA_NOWAIT);
+	if (error == 0)
+		error = adma->error;
+	if (error != 0) {
+		if (adma->loaded)
+			bus_dmamap_unload(slot->dmatag, slot->dmamap);
+		return (error);
+	}
+	adma->read = (data->flags & MMC_DATA_READ) != 0;
+	bus_dmamap_sync(slot->dmatag, slot->dmamap, adma->read ?
+	    BUS_DMASYNC_PREREAD : BUS_DMASYNC_PREWRITE);
+	bus_dmamap_sync(adma->tag, adma->map, BUS_DMASYNC_PREWRITE);
+	adma->active = true;
+	slot->flags |= SDHCI_USE_DMA;
+	slot->hostctrl &= ~SDHCI_CTRL_DMA_MASK;
+	slot->hostctrl |= SDHCI_CTRL_ADMA264;
+	WR1(slot, SDHCI_HOST_CONTROL, slot->hostctrl);
+	WR4(slot, SDHCI_ADMA_ADDRESS_LO, (uint32_t)adma->address);
+	WR4(slot, SDHCI_ADMA_ADDRESS_HI, (uint64_t)adma->address >> 32);
+	return (0);
+}
+
+static bool
+sdhci_adma_stopped(struct sdhci_slot *slot)
+{
+
+	return ((RD1(slot, SDHCI_SOFTWARE_RESET) &
+	    (SDHCI_RESET_DATA | SDHCI_RESET_ALL)) == 0 &&
+	    (RD4(slot, SDHCI_PRESENT_STATE) & SDHCI_DAT_ACTIVE) == 0);
+}
+
+static void
+sdhci_adma_done(struct sdhci_slot *slot, bool success)
+{
+	struct sdhci_adma *adma = slot->adma;
+
+	if (!slot->use_adma64 || !adma->active)
+		return;
+	bus_dmamap_sync(adma->tag, adma->map, BUS_DMASYNC_POSTWRITE);
+	bus_dmamap_sync(slot->dmatag, slot->dmamap, adma->read ?
+	    BUS_DMASYNC_POSTREAD : BUS_DMASYNC_POSTWRITE);
+	bus_dmamap_unload(slot->dmatag, slot->dmamap);
+	adma->active = false;
+	if (success) {
+		adma->transfers++;
+		if (adma->high)
+			adma->high_transfers++;
+	} else
+		adma->failures++;
+}
+
+/*
+ * Unlike the SDMA bounce buffer, the mapped data belongs to the caller.
+ * A reset timeout must not return that data while the device can use it.
+ * Keep ownership and recheck from the existing request callout.
+ */
+static bool
+sdhci_adma_abort(struct sdhci_slot *slot)
+{
+	struct sdhci_adma *adma;
+
+	if (!slot->use_adma64 || !slot->adma->active)
+		return (true);
+	adma = slot->adma;
+	if (!sdhci_adma_stopped(slot)) {
+		if (!adma->recovering) {
+			slot_printf(slot, "waiting for ADMA reset to complete\n");
+			WR4(slot, SDHCI_SIGNAL_ENABLE, 0);
+			adma->recovering = true;
+		}
+		callout_reset(&slot->timeout_callout, hz, sdhci_timeout, slot);
+		return (false);
+	}
+	sdhci_adma_done(slot, false);
+	if (adma->recovering) {
+		adma->recovering = false;
+		WR4(slot, SDHCI_INT_STATUS, SDHCI_INT_CMD_MASK |
+		    SDHCI_INT_DATA_MASK | SDHCI_INT_ADMAERR | SDHCI_INT_ACMD12ERR);
+		WR4(slot, SDHCI_SIGNAL_ENABLE, slot->intmask |= SDHCI_INT_RESPONSE);
+	}
+	return (true);
+}
+
 static int
 sdhci_dma_alloc(struct sdhci_slot *slot)
 {
@@ -875,6 +1154,8 @@ sdhci_init_slot(device_t dev, struct sdhci_slot *slot, int num)
 	kobjop_desc_t kobj_desc;
 	kobj_method_t *kobj_method;
 	uint32_t caps, caps2, freq, host_caps;
+	uint16_t ctrl2;
+	bool reset_done;
 	int err;
 	char node_name[8];
 	struct sysctl_oid *node_oid;
@@ -897,6 +1178,22 @@ sdhci_init_slot(device_t dev, struct sdhci_slot *slot, int num)
 		else
 			caps2 = 0;
 		slot->caps2 = caps2;
+	}
+	if (slot->require_adma64)
+		slot->use_adma64 = true;
+	if (slot->use_adma64 && (slot->version < SDHCI_SPEC_300 ||
+	    (caps & (SDHCI_CAN_DO_ADMA2 | SDHCI_CAN_DO_64BIT)) !=
+	    (SDHCI_CAN_DO_ADMA2 | SDHCI_CAN_DO_64BIT) ||
+	    (slot->opt & SDHCI_PLATFORM_TRANSFER) != 0 ||
+	    (slot->quirks & (SDHCI_QUIRK_BROKEN_DMA |
+	    SDHCI_QUIRK_NO_CARD_NO_RESET)) != 0)) {
+		if (slot->require_adma64) {
+			slot_printf(slot,
+			    "64-bit ADMA2 unavailable in v3 mode\n");
+			SDHCI_LOCK_DESTROY(slot);
+			return (ENXIO);
+		}
+		slot->use_adma64 = false;
 	}
 	if (slot->version >= SDHCI_SPEC_300) {
 		if ((caps & SDHCI_SLOTTYPE_MASK) != SDHCI_SLOTTYPE_REMOVABLE &&
@@ -1117,17 +1414,45 @@ no_tuning:
 	if (slot->opt & SDHCI_PLATFORM_TRANSFER)
 		slot->opt &= ~SDHCI_HAVE_DMA;
 
-	if (slot->opt & SDHCI_HAVE_DMA) {
-		err = sdhci_dma_alloc(slot);
-		if (err != 0) {
-			if (slot->opt & SDHCI_TUNING_SUPPORTED) {
-				free(slot->tune_req, M_DEVBUF);
-				free(slot->tune_cmd, M_DEVBUF);
-				free(slot->tune_data, M_DEVBUF);
+	err = 0;
+	reset_done = false;
+	if (slot->use_adma64) {
+		/*
+		 * Firmware may leave the host in v4 mode.  Check the mode
+		 * after the initial reset before using 12-byte descriptors.
+		 */
+		if (bootverbose || sdhci_debug)
+			slot_printf(slot, "Host Control 2 before reset: %#x\n",
+			    RD2(slot, SDHCI_HOST_CONTROL2));
+		SDHCI_RESET(dev, slot, SDHCI_RESET_ALL);
+		reset_done = true;
+		ctrl2 = RD2(slot, SDHCI_HOST_CONTROL2);
+		if ((ctrl2 & SDHCI_CTRL2_HOST_V4_ENABLE) != 0)
+			err = ENXIO;
+		else
+			err = sdhci_adma_alloc(slot);
+		if (err == 0) {
+			slot->opt |= SDHCI_HAVE_DMA;
+		} else {
+			if (slot->require_adma64 || bootverbose || sdhci_debug)
+				slot_printf(slot, "Cannot use 64-bit ADMA2: %d\n",
+				    err);
+			if (!slot->require_adma64) {
+				slot->use_adma64 = false;
+				err = 0;
 			}
-			SDHCI_LOCK_DESTROY(slot);
-			return (err);
 		}
+	}
+	if (!slot->use_adma64 && (slot->opt & SDHCI_HAVE_DMA))
+		err = sdhci_dma_alloc(slot);
+	if (err != 0) {
+		if (slot->opt & SDHCI_TUNING_SUPPORTED) {
+			free(slot->tune_req, M_DEVBUF);
+			free(slot->tune_cmd, M_DEVBUF);
+			free(slot->tune_data, M_DEVBUF);
+		}
+		SDHCI_LOCK_DESTROY(slot);
+		return (err);
 	}
 
 	if (bootverbose || sdhci_debug) {
@@ -1153,7 +1478,10 @@ no_tuning:
 		    SDHCI_CARD_PRESENT_TICKS, sdhci_card_poll, slot);
 	}
 
-	sdhci_init(slot);
+	if (reset_done)
+		sdhci_init_interrupts(slot);
+	else
+		sdhci_init(slot);
 
 	snprintf(node_name, sizeof(node_name), "slot%d", slot->num);
 
@@ -1163,6 +1491,21 @@ no_tuning:
 
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev), SYSCTL_CHILDREN(node_oid),
 	    OID_AUTO, "quirks", CTLFLAG_RD, &slot->quirks, 0, "Slot quirks");
+	if (slot->use_adma64) {
+		struct sysctl_ctx_list *ctx = device_get_sysctl_ctx(dev);
+		struct sysctl_oid_list *tree = SYSCTL_CHILDREN(node_oid);
+
+		SYSCTL_ADD_UINT(ctx, tree, OID_AUTO, "adma_transfers",
+		    CTLFLAG_RD, &slot->adma->transfers, 0, "Completed ADMA transfers");
+		SYSCTL_ADD_UINT(ctx, tree, OID_AUTO, "adma_high_transfers",
+		    CTLFLAG_RD, &slot->adma->high_transfers, 0,
+		    "Completed ADMA transfers with data above 4 GiB");
+		SYSCTL_ADD_UINT(ctx, tree, OID_AUTO, "adma_failures", CTLFLAG_RD,
+		    &slot->adma->failures, 0, "Failed ADMA requests");
+		SYSCTL_ADD_UINT(ctx, tree, OID_AUTO, "adma_high_table",
+		    CTLFLAG_RD, NULL, (uint64_t)slot->adma->address >> 32 != 0,
+		    "ADMA descriptor table above 4 GiB");
+	}
 
 	node_oid = SYSCTL_ADD_NODE(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(node_oid), OID_AUTO, "debug", CTLFLAG_RW, 0,
@@ -1217,8 +1560,14 @@ sdhci_cleanup_slot(struct sdhci_slot *slot)
 
 	SDHCI_LOCK(slot);
 	SDHCI_RESET(slot->bus, slot, SDHCI_RESET_ALL);
+	while (slot->use_adma64 && slot->adma->active &&
+	    !sdhci_adma_stopped(slot))
+		msleep(slot->adma, &slot->mtx, 0, "sdadma", hz);
+	sdhci_adma_done(slot, false);
 	SDHCI_UNLOCK(slot);
-	if (slot->opt & SDHCI_HAVE_DMA)
+	if (slot->use_adma64)
+		sdhci_adma_free(slot);
+	else if (slot->opt & SDHCI_HAVE_DMA)
 		sdhci_dma_free(slot);
 	if (slot->opt & SDHCI_TUNING_SUPPORTED) {
 		free(slot->tune_req, M_DEVBUF);
@@ -1242,6 +1591,10 @@ sdhci_generic_suspend(struct sdhci_slot *slot)
 	 */
 	callout_drain(&slot->retune_callout);
 	SDHCI_LOCK(slot);
+	if (slot->use_adma64 && slot->adma->active) {
+		SDHCI_UNLOCK(slot);
+		return (EBUSY);
+	}
 	slot->opt &= ~SDHCI_TUNING_ENABLED;
 	SDHCI_RESET(slot->bus, slot, SDHCI_RESET_ALL);
 	SDHCI_UNLOCK(slot);
@@ -1654,8 +2007,8 @@ sdhci_exec_tuning(struct sdhci_slot *slot, bool reset)
 	 */
 	slot->opt = opt;
 	slot->intmask = intmask;
-	WR4(slot, SDHCI_INT_ENABLE, intmask | SDHCI_INT_DMA_END |
-	    SDHCI_INT_RESPONSE);
+	WR4(slot, SDHCI_INT_ENABLE, intmask | SDHCI_INT_RESPONSE |
+	    (slot->use_adma64 ? 0 : SDHCI_INT_DMA_END));
 	WR4(slot, SDHCI_SIGNAL_ENABLE, intmask);
 
 	if ((hostctrl2 & (SDHCI_CTRL2_EXEC_TUNING |
@@ -1740,13 +2093,19 @@ sdhci_timeout(void *arg)
 {
 	struct sdhci_slot *slot = arg;
 
+	if (slot->use_adma64 && slot->adma->recovering) {
+		if (sdhci_adma_abort(slot))
+			sdhci_req_done(slot);
+		return;
+	}
 	if (slot->curcmd != NULL) {
 		slot_printf(slot, "Controller timeout\n");
 		sdhci_dumpregs(slot);
 		SDHCI_RESET(slot->bus, slot,
 		    SDHCI_RESET_CMD | SDHCI_RESET_DATA);
 		slot->curcmd->error = MMC_ERR_TIMEOUT;
-		sdhci_req_done(slot);
+		if (sdhci_adma_abort(slot))
+			sdhci_req_done(slot);
 	} else {
 		slot_printf(slot, "Spurious timeout - no active command\n");
 	}
@@ -1873,6 +2232,17 @@ sdhci_start_command(struct sdhci_slot *slot, struct mmc_command *cmd)
 		flags |= SDHCI_CMD_DATA;
 	if (cmd->opcode == MMC_STOP_TRANSMISSION)
 		flags |= SDHCI_CMD_TYPE_ABORT;
+	/*
+	 * The controller consumes the tuning block internally and signals
+	 * buffer ready.  There is no data buffer to map for this command.
+	 */
+	if (slot->use_adma64 && cmd->data != NULL &&
+	    cmd != slot->tune_cmd && sdhci_adma_start(slot, cmd->data) != 0) {
+		slot->adma->failures++;
+		cmd->error = MMC_ERR_FAILED;
+		sdhci_req_done(slot);
+		return;
+	}
 	/* Prepare data. */
 	sdhci_start_data(slot, cmd->data);
 	/*
@@ -1925,7 +2295,8 @@ sdhci_finish_command(struct sdhci_slot *slot)
 			slot->retune_req |= SDHCI_RETUNE_REQ_RESET;
 		SDHCI_RESET(slot->bus, slot, SDHCI_RESET_CMD);
 		SDHCI_RESET(slot->bus, slot, SDHCI_RESET_DATA);
-		sdhci_start(slot);
+		if (sdhci_adma_abort(slot))
+			sdhci_start(slot);
 		return;
 	}
 	/* If command has response - fetch it. */
@@ -1993,6 +2364,9 @@ sdhci_start_data(struct sdhci_slot *slot, const struct mmc_data *data)
 	if (data == NULL)
 		return;
 
+	if (slot->use_adma64)
+		goto blocks;
+
 	/* Use DMA if possible. */
 	if ((slot->opt & SDHCI_HAVE_DMA))
 		slot->flags |= SDHCI_USE_DMA;
@@ -2027,6 +2401,7 @@ sdhci_start_data(struct sdhci_slot *slot, const struct mmc_data *data)
 			slot->intmask |= SDHCI_INT_DMA_END;
 		WR4(slot, SDHCI_SIGNAL_ENABLE, slot->intmask);
 	}
+blocks:
 	/* Current data offset for both PIO and DMA. */
 	slot->offset = 0;
 #ifdef MMCCAM
@@ -2066,7 +2441,10 @@ sdhci_finish_data(struct sdhci_slot *slot)
 		    slot->intmask |= SDHCI_INT_RESPONSE);
 	}
 	/* Unload rest of data from DMA buffer. */
-	if (!slot->data_done && (slot->flags & SDHCI_USE_DMA) &&
+	if (slot->use_adma64) {
+		if (slot->curcmd->error == 0)
+			sdhci_adma_done(slot, true);
+	} else if (!slot->data_done && (slot->flags & SDHCI_USE_DMA) &&
 	    slot->curcmd->data != NULL) {
 		if (data->flags & MMC_DATA_READ) {
 			left = data->len - slot->offset;
@@ -2085,7 +2463,8 @@ sdhci_finish_data(struct sdhci_slot *slot)
 			slot->retune_req |= SDHCI_RETUNE_REQ_RESET;
 		SDHCI_RESET(slot->bus, slot, SDHCI_RESET_CMD);
 		SDHCI_RESET(slot->bus, slot, SDHCI_RESET_DATA);
-		sdhci_start(slot);
+		if (sdhci_adma_abort(slot))
+			sdhci_start(slot);
 		return;
 	}
 	/* If we already have command response - finish. */
@@ -2318,7 +2697,10 @@ sdhci_data_irq(struct sdhci_slot *slot, uint32_t intmask)
 		sdhci_dumpregs(slot);
 		return;
 	}
-	if (intmask & SDHCI_INT_DATA_TIMEOUT)
+	if (intmask & SDHCI_INT_ADMAERR) {
+		slot_printf(slot, "ADMA error %#x\n", RD1(slot, SDHCI_ADMA_ERR));
+		slot->curcmd->error = MMC_ERR_FAILED;
+	} else if (intmask & SDHCI_INT_DATA_TIMEOUT)
 		slot->curcmd->error = MMC_ERR_TIMEOUT;
 	else if (intmask & (SDHCI_INT_DATA_CRC | SDHCI_INT_DATA_END_BIT))
 		slot->curcmd->error = MMC_ERR_BADCRC;
@@ -2344,6 +2726,9 @@ sdhci_data_irq(struct sdhci_slot *slot, uint32_t intmask)
 		sdhci_finish_data(slot);
 		return;
 	}
+	if (slot->use_adma64)
+		intmask &= ~(SDHCI_INT_DMA_END | SDHCI_INT_DATA_AVAIL |
+		    SDHCI_INT_SPACE_AVAIL);
 	/* Handle PIO interrupt. */
 	if (intmask & (SDHCI_INT_DATA_AVAIL | SDHCI_INT_SPACE_AVAIL)) {
 		if ((slot->opt & SDHCI_PLATFORM_TRANSFER) &&
@@ -2436,10 +2821,14 @@ sdhci_acmd_irq(struct sdhci_slot *slot, uint16_t acmd_err)
 void
 sdhci_generic_intr(struct sdhci_slot *slot)
 {
-	uint32_t intmask, present;
+	uint32_t intmask, present, data_mask;
 	uint16_t val16;
 
 	SDHCI_LOCK(slot);
+	if (slot->use_adma64 && slot->adma->recovering) {
+		SDHCI_UNLOCK(slot);
+		return;
+	}
 	/* Read slot interrupt status. */
 	intmask = RD4(slot, SDHCI_INT_STATUS);
 	if (intmask == 0 || intmask == 0xffffffff) {
@@ -2481,11 +2870,14 @@ sdhci_generic_intr(struct sdhci_slot *slot)
 		sdhci_cmd_irq(slot, intmask & SDHCI_INT_CMD_MASK);
 	}
 	/* Handle data interrupts. */
-	if (intmask & SDHCI_INT_DATA_MASK) {
-		WR4(slot, SDHCI_INT_STATUS, intmask & SDHCI_INT_DATA_MASK);
+	data_mask = SDHCI_INT_DATA_MASK;
+	if (slot->use_adma64)
+		data_mask |= SDHCI_INT_ADMAERR;
+	if (intmask & data_mask) {
+		WR4(slot, SDHCI_INT_STATUS, intmask & data_mask);
 		/* Don't call data_irq in case of errored command. */
 		if ((intmask & SDHCI_INT_CMD_ERROR_MASK) == 0)
-			sdhci_data_irq(slot, intmask & SDHCI_INT_DATA_MASK);
+			sdhci_data_irq(slot, intmask & data_mask);
 	}
 	/* Handle AutoCMD12 error interrupt. */
 	if (intmask & SDHCI_INT_ACMD12ERR) {
@@ -2501,7 +2893,7 @@ sdhci_generic_intr(struct sdhci_slot *slot)
 	}
 	intmask &= ~(SDHCI_INT_ERROR | SDHCI_INT_TUNEERR | SDHCI_INT_RETUNE |
 	    SDHCI_INT_CARD_INSERT | SDHCI_INT_CARD_REMOVE | SDHCI_INT_CMD_MASK |
-	    SDHCI_INT_DATA_MASK | SDHCI_INT_ACMD12ERR | SDHCI_INT_BUS_POWER);
+	    data_mask | SDHCI_INT_ACMD12ERR | SDHCI_INT_BUS_POWER);
 	/* The rest is unknown. */
 	if (intmask) {
 		WR4(slot, SDHCI_INT_STATUS, intmask);
@@ -2578,6 +2970,10 @@ sdhci_generic_read_ivar(device_t bus, device_t child, int which,
 		*result = slot->host.ios.timing;
 		break;
 	case MMCBR_IVAR_MAX_DATA:
+		if (slot->use_adma64) {
+			*result = MIN(maxphys / MMC_SECTOR_SIZE, 65535);
+			break;
+		}
 		/*
 		 * Re-tuning modes 1 and 2 restrict the maximum data length
 		 * per read/write command to 4 MiB.
@@ -2788,6 +3184,8 @@ sdhci_cam_action(struct cam_sim *sim, union ccb *ccb)
 		} else {
 			max_data = 65535;
 		}
+		if (slot->use_adma64)
+			max_data = MIN(max_data, maxphys / MMC_SECTOR_SIZE);
 		cts->proto_specific.mmc.host_max_data = max_data;
 
 		memcpy(&cts->proto_specific.mmc.ios, &slot->host.ios, sizeof(struct mmc_ios));

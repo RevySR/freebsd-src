@@ -372,10 +372,18 @@ struct sdhci_slot {
 	uint32_t	timeout_clk;	/* Timeout freq */
 	bus_dma_tag_t	dmatag;
 	bus_dmamap_t	dmamap;
-	u_char		*dmamem;
+	union {
+		u_char	*dmamem;	/* SDMA bounce buffer */
+		struct sdhci_adma *adma; /* ADMA2 transfer state */
+	};
 	bus_addr_t	paddr;		/* DMA buffer address */
-	uint32_t	sdma_bbufsz;	/* SDMA bounce buffer size */
+	union {
+		uint32_t sdma_bbufsz;	/* SDMA bounce buffer size */
+		uint32_t adma_boundary;	/* ADMA data segment boundary */
+	};
 	uint8_t		sdma_boundary;	/* SDMA boundary */
+	bool		require_adma64;	/* Use v3 ADMA2, never SDMA or PIO */
+	bool		use_adma64;	/* Requested, then selected at init */
 	struct task	card_task;	/* Card presence check task */
 	struct timeout_task
 			card_delayed_task;/* Card insert delayed task */
