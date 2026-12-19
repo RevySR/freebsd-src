@@ -305,14 +305,13 @@ mmc_fdt_gpio_teardown(struct mmc_helper *helper)
 
 	if (helper->cd_ihandler != NULL)
 		bus_teardown_intr(helper->dev, helper->cd_ires, helper->cd_ihandler);
+	taskqueue_drain_timeout(taskqueue_bus, &helper->cd_delayed_task);
 	if (helper->wp_pin != NULL)
 		gpio_pin_release(helper->wp_pin);
 	if (helper->cd_pin != NULL)
 		gpio_pin_release(helper->cd_pin);
 	if (helper->cd_ires != NULL)
-		bus_release_resource(helper->dev, SYS_RES_IRQ, 0, helper->cd_ires);
-
-	taskqueue_drain_timeout(taskqueue_bus, &helper->cd_delayed_task);
+		bus_release_resource(helper->dev, helper->cd_ires);
 }
 
 bool
@@ -325,7 +324,8 @@ mmc_fdt_gpio_get_present(struct mmc_helper *helper)
 	if (helper->cd_pin == NULL)
 		return (false);
 
-	gpio_pin_is_active(helper->cd_pin, &pinstate);
+	if (gpio_pin_is_active(helper->cd_pin, &pinstate) != 0)
+		return (false);
 
 	return (pinstate ^ (bool)(helper->props & MMC_PROP_CD_INVERTED));
 }
