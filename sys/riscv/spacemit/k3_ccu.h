@@ -19,6 +19,14 @@
 #define	CLK_APMU_UFS_REFCLK	94
 #endif
 
+/* Ethernet clock selectors, gates and reset lines share these registers. */
+#define	K3_APMU_EMAC0_CLK_RES_CTRL	0x3e4
+#define	K3_APMU_EMAC1_CLK_RES_CTRL	0x3ec
+#define	K3_APMU_EMAC2_CLK_RES_CTRL	0x248
+
+#define	K3_APMU_ACLK_CLK_CTRL		0x388
+#define	 K3_APMU_ACLK_FC		(1U << 4)
+
 enum k3_unit {
 	K3_PLL, K3_MPMU, K3_APBC, K3_APMU, K3_DCIU
 };
