@@ -23,6 +23,7 @@
 #include <net/if.h>
 #include <net/if_var.h>
 #include <net/if_media.h>
+#include <net/bpf.h>
 
 #include <dev/eqos/if_eqos_var.h>
 
@@ -35,6 +36,9 @@ struct eqos_ptp {
 	uint32_t		addend;
 	int			ppb;
 	bool			running;
+	int			tx_bpf;
+	uint64_t		tx_timestamps;
+	uint64_t		tx_stamp_missed;
 	uint64_t		rx_timestamps;
 	uint64_t		rx_stamp_missed;
 };
@@ -343,6 +347,58 @@ eqos_ptp_rx(struct eqos_queue *q, int head, struct mbuf *m)
 		q->sc->ptp->rx_stamp_missed++;
 }
 
+static int
+eqos_ptp_tx_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct eqos_softc *sc = arg1;
+	int value, error;
+
+	EQOS_LOCK(sc);
+	value = sc->ptp->tx_bpf;
+	EQOS_UNLOCK(sc);
+	error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (value != 0 && value != 1)
+		return (EINVAL);
+	EQOS_LOCK(sc);
+	sc->ptp->tx_bpf = value;
+	EQOS_UNLOCK(sc);
+	return (0);
+}
+
+bool
+eqos_ptp_tx_requested(struct eqos_softc *sc)
+{
+
+	EQOS_ASSERT_LOCKED(sc);
+	return (sc->ptp->running && sc->ptp->tx_bpf != 0 &&
+	    bpf_peers_present_if(sc->ifp));
+}
+
+void
+eqos_ptp_tx(struct eqos_queue *q, uint32_t status, struct mbuf *m)
+{
+	struct eqos_softc *sc = q->sc;
+	struct eqos_dma_desc *desc;
+
+	/* A forwarded packet may still carry an ingress timestamp. */
+	m->m_flags &= ~(M_TSTMP | M_TSTMP_HPREC);
+	desc = &q->tx.desc_ring[q->tx.tail];
+	rmb();
+	if ((status & (EQOS_TDES3_CONTEXT | EQOS_TDES3_ES | EQOS_TDES3_LD |
+	    EQOS_TDES3_TIMESTAMP_STATUS)) ==
+	    (EQOS_TDES3_LD | EQOS_TDES3_TIMESTAMP_STATUS) &&
+	    eqos_ptp_uptime(sc, le32toh(desc->des1), le32toh(desc->des0),
+	    &m->m_pkthdr.rcv_tstmp)) {
+		m->m_flags |= M_TSTMP;
+		sc->ptp->tx_timestamps++;
+	} else {
+		sc->ptp->tx_stamp_missed++;
+	}
+	bpf_mtap_if(sc->ifp, m);
+}
+
 void
 eqos_ptp_attach(struct eqos_softc *sc)
 {
@@ -368,6 +424,13 @@ eqos_ptp_attach(struct eqos_softc *sc)
 	    &sc->ptp->rx_timestamps, 0, "Packets with receive timestamps");
 	SYSCTL_ADD_U64(ctx, tree, OID_AUTO, "rx_stamp_missed", CTLFLAG_RD,
 	    &sc->ptp->rx_stamp_missed, 0, "Packets missing a receive timestamp");
+	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "tx_timestamp_bpf",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    eqos_ptp_tx_sysctl, "I", "Timestamp outgoing packets for BPF");
+	SYSCTL_ADD_U64(ctx, tree, OID_AUTO, "tx_timestamps", CTLFLAG_RD,
+	    &sc->ptp->tx_timestamps, 0, "Packets with transmit timestamps");
+	SYSCTL_ADD_U64(ctx, tree, OID_AUTO, "tx_stamp_missed", CTLFLAG_RD,
+	    &sc->ptp->tx_stamp_missed, 0, "Missing transmit timestamps");
 	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "ptp_time",
 	    CTLTYPE_U64 | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
 	    eqos_ptp_time_sysctl, "QU", "PTP clock time in nanoseconds");

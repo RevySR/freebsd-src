@@ -325,7 +325,7 @@ eqos_tso_header(struct mbuf *m, u_int *hlen, u_int *thlen)
 }
 
 static int
-eqos_setup_txbuf(struct eqos_queue *q, struct mbuf **mp)
+eqos_setup_txbuf(struct eqos_queue *q, struct mbuf **mp, bool stamp)
 {
 	struct eqos_softc *sc = q->sc;
 	bus_dma_segment_t segs[TX_MAX_SEGS];
@@ -384,6 +384,7 @@ eqos_setup_txbuf(struct eqos_queue *q, struct mbuf **mp)
 		q->tx.buf_map[first].map = map;
 	}
 	q->tx.buf_map[last].mbuf = m;
+	q->tx_tap[last] = stamp;
 
 	flags = EQOS_TDES3_FD;
 	len = m->m_pkthdr.len;
@@ -420,6 +421,10 @@ eqos_setup_txbuf(struct eqos_queue *q, struct mbuf **mp)
 		flags = EQOS_TDES3_OWN;
 		q->tx.head = TX_NEXT(q->tx.head);
 	}
+
+	/* Request the timestamp on the first data descriptor. */
+	if (stamp)
+		q->tx.desc_ring[first].des2 |= htole32(EQOS_TDES2_TTSE);
 
 	/*
 	 * Defer setting OWN bit on the first descriptor
@@ -829,6 +834,7 @@ eqos_start_locked(if_t ifp)
 	struct mbuf *m;
 	struct eqos_queue *q;
 	u_int i, pending = 0;
+	bool stamp;
 	int error;
 
 	if (!sc->link_up)
@@ -849,7 +855,10 @@ eqos_start_locked(if_t ifp)
 			break;
 		}
 
-		error = eqos_setup_txbuf(q, &m);
+		/* A TSO buffer represents multiple wire packets. */
+		stamp = sc->ptp != NULL && eqos_ptp_tx_requested(sc) &&
+		    (m->m_pkthdr.csum_flags & CSUM_TSO) == 0;
+		error = eqos_setup_txbuf(q, &m, stamp);
 		if (error != 0) {
 			/* An idle ring cannot generate a completion to wake us. */
 			if (error == EINVAL || q->tx.head == q->tx.tail) {
@@ -861,7 +870,8 @@ eqos_start_locked(if_t ifp)
 			if_setdrvflagbits(ifp, IFF_DRV_OACTIVE, 0);
 			break;
 		}
-		bpf_mtap_if(ifp, m);
+		if (!stamp)
+			bpf_mtap_if(ifp, m);
 		pending |= 1U << i;
 	}
 
@@ -1046,6 +1056,8 @@ eqos_txintr(struct eqos_queue *q)
 			bus_dmamap_sync(q->tx.buf_tag, bmap->map,
 			    BUS_DMASYNC_POSTWRITE);
 			bus_dmamap_unload(q->tx.buf_tag, bmap->map);
+			if (q->tx_tap[q->tx.tail])
+				eqos_ptp_tx(q, tdes3, bmap->mbuf);
 			m_freem(bmap->mbuf);
 			bmap->mbuf = NULL;
 		}

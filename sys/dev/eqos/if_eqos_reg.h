@@ -297,6 +297,7 @@
 #define	 GMAC_DMA_CHAN0_STATUS_TPS		(1U << 1)
 #define	 GMAC_DMA_CHAN0_STATUS_TI		(1U << 0)
 
+#define	EQOS_TDES2_TTSE				(1U << 30)
 #define	EQOS_TDES2_IOC				(1U << 31)
 #define	EQOS_TDES3_OWN				(1U << 31)
 #define	EQOS_TDES3_CONTEXT			(1U << 30)
@@ -307,6 +308,7 @@
 #define	EQOS_TDES3_CIC_FULL			(3U << 16)
 #define	EQOS_TDES3_FD				(1U << 29)
 #define	EQOS_TDES3_LD				(1U << 28)
+#define	EQOS_TDES3_TIMESTAMP_STATUS		(1U << 17)
 #define	EQOS_TDES3_DE				(1U << 23)
 #define	EQOS_TDES3_OE				(1U << 21)
 #define	EQOS_TDES3_ES				(1U << 15)

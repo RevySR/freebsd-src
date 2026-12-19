@@ -79,6 +79,7 @@ struct eqos_queue {
 	u_int			index;
 	int			tx_watchdog;
 	struct eqos_ring	tx;
+	bool			tx_tap[EQOS_DMA_DESC_COUNT];
 	struct eqos_ring	rx;
 	bus_dmamap_t		rx_spare;
 };
@@ -139,6 +140,8 @@ void eqos_ptp_detach(struct eqos_softc *);
 void eqos_ptp_start(struct eqos_softc *);
 void eqos_ptp_stop(struct eqos_softc *);
 int eqos_ptp_enable_rx(struct eqos_softc *, bool);
+bool eqos_ptp_tx_requested(struct eqos_softc *);
+void eqos_ptp_tx(struct eqos_queue *, uint32_t, struct mbuf *);
 void eqos_ptp_rx(struct eqos_queue *, int, struct mbuf *);
 
 DECLARE_CLASS(eqos_driver);
