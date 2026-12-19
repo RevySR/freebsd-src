@@ -490,8 +490,19 @@ in6_pcbconnect(struct inpcb *inp, struct sockaddr_in6 *sin6, struct ucred *cred,
 		    sas_required);
 		if (__predict_false(error))
 			return (error);
-	} else
+	} else {
+		/*
+		 * Binding a source address skips in6_pcbladdr(), but a
+		 * user-supplied destination still needs its scope embedded.
+		 * The SYN cache already supplies an internal address.
+		 */
+		if (sas_required) {
+			error = sa6_embedscope(sin6, V_ip6_use_defzone);
+			if (error != 0)
+				return (error);
+		}
 		laddr6.sin6_addr = inp->in6p_laddr;
+	}
 
 	if (anonport) {
 		error = in_pcb_lport_dest(&ipictx, inp,
