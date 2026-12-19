@@ -175,6 +175,7 @@
 #define	 GMAC_TCR_TSINIT			(1U << 2)
 #define	 GMAC_TCR_TSUPDT			(1U << 3)
 #define	 GMAC_TCR_TSADDREG			(1U << 5)
+#define	 GMAC_TCR_TSENALL			(1U << 8)
 #define	 GMAC_TCR_TSCTRLSSR			(1U << 9)
 #define	GMAC_MAC_SUB_SECOND_INCREMENT		0x0B04
 #define	 GMAC_SSIR_SSINC_SHIFT			16
@@ -314,6 +315,9 @@
 #define	EQOS_RDES3_IOC				(1U << 30)
 #define	EQOS_RDES3_BUF1V			(1U << 24)
 /* Write-back format. Bits 30 and 24 change meaning after ownership. */
+#define	EQOS_RDES1_TIMESTAMP_AVAILABLE		(1U << 14)
+#define	EQOS_RDES1_TIMESTAMP_DROPPED		(1U << 15)
+#define	EQOS_RDES3_RDES1_VALID			(1U << 26)
 #define	EQOS_RDES3_CONTEXT			(1U << 30)
 #define	EQOS_RDES3_FD				(1U << 29)
 #define	EQOS_RDES3_LD				(1U << 28)

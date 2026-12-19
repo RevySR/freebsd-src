@@ -466,8 +466,15 @@ eqos_setup_rxbuf(struct eqos_queue *q, int index, struct mbuf *m)
 	}
 	KASSERT(nsegs == 1 && seg.ds_len >= RX_BUF_SIZE,
 	    ("invalid EQOS RX mapping"));
-	if (slot->mbuf != NULL)
+	if (slot->mbuf != NULL) {
+		/*
+		 * Read the completion before returning the descriptor to DMA.
+		 * Leave the original mbuf untouched if the new mapping fails.
+		 */
+		if ((if_getcapenable(q->sc->ifp) & IFCAP_HWRXTSTMP) != 0)
+			eqos_ptp_rx(q, index, slot->mbuf);
 		bus_dmamap_unload(q->rx.buf_tag, slot->map);
+	}
 	map = slot->map;
 	slot->map = q->rx_spare;
 	q->rx_spare = map;
@@ -942,7 +949,7 @@ eqos_stop(struct eqos_softc *sc)
 	WR4(sc, GMAC_MAC_CONFIGURATION, val);
 
 	eqos_ptp_stop(sc);
-	if (sc->nqueues > 1 || sc->tso) {
+	if (sc->nqueues > 1 || sc->tso || sc->ptp != NULL) {
 		sc->reset_pending = true;
 		error = eqos_reset_queues(sc);
 	}
@@ -973,8 +980,10 @@ eqos_rxintr(struct eqos_queue *q)
 		m = slot->mbuf;
 		bus_dmamap_sync(q->rx.buf_tag, slot->map, BUS_DMASYNC_POSTREAD);
 		length = rdes3 & EQOS_RDES3_LENGTH_MASK;
-		/* This receive path handles exactly one descriptor per frame. */
-		if ((rdes3 & (EQOS_RDES3_CONTEXT | EQOS_RDES3_ES |
+		if ((rdes3 & EQOS_RDES3_CONTEXT) != 0) {
+			/* Recycle the unused buffer without counting a frame. */
+			m = NULL;
+		} else if ((rdes3 & (EQOS_RDES3_ES |
 		    EQOS_RDES3_CRC | EQOS_RDES3_GP | EQOS_RDES3_RE |
 		    EQOS_RDES3_OE)) != 0 ||
 		    (rdes3 & (EQOS_RDES3_FD | EQOS_RDES3_LD)) !=
@@ -1216,8 +1225,16 @@ eqos_ioctl(if_t ifp, u_long cmd, caddr_t data)
 			mask &= ~IFCAP_TSO4;
 		if ((mask & IFCAP_TXCSUM_IPV6) == 0)
 			mask &= ~IFCAP_TSO6;
-		if_setcapenable(ifp, mask);
-		eqos_hwassist(ifp);
+		EQOS_LOCK(sc);
+		if (((mask ^ if_getcapenable(ifp)) & IFCAP_HWRXTSTMP) != 0 &&
+		    (if_getdrvflags(ifp) & IFF_DRV_RUNNING) != 0)
+			error = eqos_ptp_enable_rx(sc,
+			    (mask & IFCAP_HWRXTSTMP) != 0);
+		if (error == 0) {
+			if_setcapenable(ifp, mask);
+			eqos_hwassist(ifp);
+		}
+		EQOS_UNLOCK(sc);
 		break;
 
 	default:

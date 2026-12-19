@@ -138,6 +138,8 @@ void eqos_ptp_attach(struct eqos_softc *);
 void eqos_ptp_detach(struct eqos_softc *);
 void eqos_ptp_start(struct eqos_softc *);
 void eqos_ptp_stop(struct eqos_softc *);
+int eqos_ptp_enable_rx(struct eqos_softc *, bool);
+void eqos_ptp_rx(struct eqos_queue *, int, struct mbuf *);
 
 DECLARE_CLASS(eqos_driver);
 int eqos_attach(device_t);

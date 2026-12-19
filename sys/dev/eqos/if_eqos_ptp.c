@@ -35,11 +35,14 @@ struct eqos_ptp {
 	uint32_t		addend;
 	int			ppb;
 	bool			running;
+	uint64_t		rx_timestamps;
+	uint64_t		rx_stamp_missed;
 };
 
 #define	EQOS_NSEC		1000000000ULL
 #define	EQOS_PTP_CMD_POLLS	10000
 #define	EQOS_PTP_CMD_POLL_US	10
+#define	EQOS_PTP_RX_POLLS	10
 #define	PTP_BASE	(GMAC_TCR_TSENA | GMAC_TCR_TSCFUPDT | GMAC_TCR_TSCTRLSSR)
 
 /*
@@ -146,6 +149,33 @@ eqos_ptp_snapshot(struct eqos_softc *sc, uint64_t *clock, uint64_t *uptime)
 	return (EAGAIN);
 }
 
+/*
+ * FreeBSD packet timestamps are relative to boot. Measure the packet
+ * age using the MAC clock and subtract it from the sampled uptime.
+ */
+static bool
+eqos_ptp_uptime(struct eqos_softc *sc, uint32_t sec, uint32_t nsec,
+    uint64_t *stamp)
+{
+	uint64_t age, clock, uptime;
+
+	if (nsec >= EQOS_NSEC || !sc->ptp->running ||
+	    eqos_ptp_snapshot(sc, &clock, &uptime) != 0)
+		return (false);
+	age = clock - (sec * EQOS_NSEC + nsec);
+	if (clock < sec * EQOS_NSEC + nsec)
+		age += EQOS_NSEC << 32;
+	/* Reject stale descriptors after a clock step. */
+	if (age > EQOS_NSEC * EQOS_WATCHDOG_TIMEOUT_SECS)
+		return (false);
+	if (sc->ptp->ppb != 0)
+		age = age * EQOS_NSEC / (1000000000LL + sc->ptp->ppb);
+	if (age > uptime)
+		return (false);
+	*stamp = uptime - age;
+	return (true);
+}
+
 static int
 eqos_ptp_time_sysctl(SYSCTL_HANDLER_ARGS)
 {
@@ -210,6 +240,18 @@ eqos_ptp_ppb_sysctl(SYSCTL_HANDLER_ARGS)
 	return (error);
 }
 
+int
+eqos_ptp_enable_rx(struct eqos_softc *sc, bool enable)
+{
+
+	EQOS_ASSERT_LOCKED(sc);
+	if (!sc->ptp->running)
+		return (ENETDOWN);
+	WR4(sc, GMAC_MAC_TIMESTAMP_CONTROL,
+	    PTP_BASE | (enable ? GMAC_TCR_TSENALL : 0));
+	return (0);
+}
+
 void
 eqos_ptp_start(struct eqos_softc *sc)
 {
@@ -231,10 +273,13 @@ eqos_ptp_start(struct eqos_softc *sc)
 	}
 	if (error != 0) {
 		WR4(sc, GMAC_MAC_TIMESTAMP_CONTROL, 0);
+		if_setcapenablebit(sc->ifp, 0, IFCAP_HWRXTSTMP);
 		device_printf(sc->dev, "cannot start PTP clock: %d\n", error);
 		return;
 	}
 	ptp->running = true;
+	if ((if_getcapenable(sc->ifp) & IFCAP_HWRXTSTMP) != 0)
+		eqos_ptp_enable_rx(sc, true);
 }
 
 void
@@ -248,6 +293,56 @@ eqos_ptp_stop(struct eqos_softc *sc)
 	}
 }
 
+static bool
+eqos_rx_timestamp(struct eqos_queue *q, int head, uint32_t rdes3,
+    struct mbuf *m)
+{
+	struct eqos_ring *rx = &q->rx;
+	struct eqos_dma_desc *ctx;
+	uint32_t rdes1, status;
+	int i;
+
+	if ((rdes3 & EQOS_RDES3_RDES1_VALID) == 0)
+		return (false);
+	rdes1 = le32toh(rx->desc_ring[head].des1);
+	if ((rdes1 & (EQOS_RDES1_TIMESTAMP_AVAILABLE |
+	    EQOS_RDES1_TIMESTAMP_DROPPED)) != EQOS_RDES1_TIMESTAMP_AVAILABLE)
+		return (false);
+
+	/* The timestamp is in the following context descriptor. */
+	ctx = &rx->desc_ring[(head + 1) % EQOS_DMA_DESC_COUNT];
+	for (i = 0; i < EQOS_PTP_RX_POLLS; i++) {
+		status = le32toh(ctx->des3);
+		if ((status & EQOS_RDES3_OWN) == 0)
+			break;
+		bus_dmamap_sync(rx->desc_tag, rx->desc_map,
+		    BUS_DMASYNC_PREREAD | BUS_DMASYNC_PREWRITE);
+		bus_dmamap_sync(rx->desc_tag, rx->desc_map,
+		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
+	}
+	if ((status & (EQOS_RDES3_CONTEXT | EQOS_RDES3_OWN)) !=
+	    EQOS_RDES3_CONTEXT)
+		return (false);
+	rmb();
+	if (!eqos_ptp_uptime(q->sc, le32toh(ctx->des1), le32toh(ctx->des0),
+	    &m->m_pkthdr.rcv_tstmp))
+		return (false);
+	m->m_flags |= M_TSTMP;
+	return (true);
+}
+
+void
+eqos_ptp_rx(struct eqos_queue *q, int head, struct mbuf *m)
+{
+	uint32_t rdes3;
+
+	rdes3 = le32toh(q->rx.desc_ring[head].des3);
+	if (eqos_rx_timestamp(q, head, rdes3, m))
+		q->sc->ptp->rx_timestamps++;
+	else
+		q->sc->ptp->rx_stamp_missed++;
+}
+
 void
 eqos_ptp_attach(struct eqos_softc *sc)
 {
@@ -259,6 +354,8 @@ eqos_ptp_attach(struct eqos_softc *sc)
 	    !eqos_ptp_params(sc->ptp_clock, &inc, &addend))
 		return;
 
+	/* Leave timestamping off by default. It doubles ring usage. */
+	if_setcapabilitiesbit(sc->ifp, IFCAP_HWRXTSTMP, 0);
 	sc->ptp = malloc(sizeof(*sc->ptp), M_DEVBUF, M_WAITOK | M_ZERO);
 	sc->ptp->increment = inc;
 	sc->ptp->addend = addend;
@@ -267,6 +364,10 @@ eqos_ptp_attach(struct eqos_softc *sc)
 	tree = SYSCTL_CHILDREN(device_get_sysctl_tree(sc->dev));
 	SYSCTL_ADD_UINT(ctx, tree, OID_AUTO, "ptp_clock", CTLFLAG_RD,
 	    &sc->ptp_clock, 0, "PTP reference clock frequency in Hz");
+	SYSCTL_ADD_U64(ctx, tree, OID_AUTO, "rx_timestamps", CTLFLAG_RD,
+	    &sc->ptp->rx_timestamps, 0, "Packets with receive timestamps");
+	SYSCTL_ADD_U64(ctx, tree, OID_AUTO, "rx_stamp_missed", CTLFLAG_RD,
+	    &sc->ptp->rx_stamp_missed, 0, "Packets missing a receive timestamp");
 	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "ptp_time",
 	    CTLTYPE_U64 | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
 	    eqos_ptp_time_sysctl, "QU", "PTP clock time in nanoseconds");
