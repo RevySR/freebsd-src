@@ -50,6 +50,7 @@ struct sgclk_softc {
 	struct sgclk_softc *pll;
 	struct sgclk_softc *generator;
 	struct clknode	*mux[2];
+	struct clknode	*mux44[7];
 	struct resource	*regs;
 	struct mtx	lock;
 	struct clkdom	*dom;
@@ -176,7 +177,11 @@ static const struct sgclk_def gen[] = {
 struct sgclk_node {
 	struct sgclk_softc	*sc;
 	struct sgclk_def	def;
+	u_int			id;
 };
+
+static int sg44clk_set_mux(struct sgclk_node *, int);
+static int sg44pll_set_freq(struct sgclk_node *, uint64_t, uint64_t *, int);
 
 static int
 sgclk_init(struct clknode *clk, device_t dev)
@@ -293,6 +298,8 @@ sgclk_set_mux(struct clknode *clk, int idx)
 	uint32_t gate, mask, v;
 	u_int pll;
 
+	if (cn->def.type == MUX44)
+		return (sg44clk_set_mux(cn, idx));
 	/* CPU and AXI select FPLL at zero and MPLL at one. */
 	if (cn->def.type != MUX || cn->def.bit > 1 || (idx != 0 && idx != 1))
 		return (ENXIO);
@@ -386,8 +393,10 @@ sgclk_set_freq(struct clknode *clk, uint64_t fin, uint64_t *fout, int flags,
 	struct sgclk_node *cn = clknode_get_softc(clk);
 	const struct sgclk_def *d = &cn->def;
 	struct sgclk_softc *sc = cn->sc;
+	struct clknode *restore;
 	uint64_t div, rate;
 	uint32_t v, mask;
+	int error;
 
 	if (d->type == GATE || d->type == MUX44) {
 		*done = 0;
@@ -396,7 +405,10 @@ sgclk_set_freq(struct clknode *clk, uint64_t fin, uint64_t *fout, int flags,
 	*done = 1;
 	if (d->type == PLL && d->reg == MPLL_CONTROL)
 		return (sgpll_set_freq(sc, fin, fout, flags));
-	if (d->type != DIV || d->readonly || *fout == 0)
+	if (d->type == PLL44 && cn->id >= CLK_MPLL0)
+		return (sg44pll_set_freq(cn, fin, fout, flags));
+	if ((d->type != DIV && d->type != BRANCH44) || d->readonly ||
+	    *fout == 0)
 		return (ENXIO);
 	mask = (1U << d->bit) - 1;
 	/* The largest divisor gives the lowest available rate. */
@@ -414,14 +426,36 @@ sgclk_set_freq(struct clknode *clk, uint64_t fin, uint64_t *fout, int flags,
 	*fout = rate;
 	if ((flags & CLK_SET_DRYRUN) != 0)
 		return (0);
+	restore = NULL;
+	if (d->type == BRANCH44) {
+		struct clknode *mux = sc->mux44[cn->id / 2];
+
+		if (clknode_get_parent(mux) == clk) {
+			/* Only the fixed input can serve as a safe fallback. */
+			if (clknode_get_parent_idx(mux) == 0)
+				return (EBUSY);
+			error = clknode_set_parent_by_idx(mux, 0);
+			if (error != 0)
+				return (error);
+			restore = mux;
+		}
+	}
 	mtx_lock(&sc->lock);
 	v = bus_read_4(sc->regs, d->reg) & ~DIV_RUN;
 	bus_write_4(sc->regs, d->reg, v);
+	fence();
 	v = (v & ~(mask << DIV_SHIFT)) | DIV_SELECT | (div << DIV_SHIFT);
 	bus_write_4(sc->regs, d->reg, v);
+	fence();
 	bus_write_4(sc->regs, d->reg, v | DIV_RUN);
 	fence();
+	v = bus_read_4(sc->regs, d->reg);
 	mtx_unlock(&sc->lock);
+	if ((v & (DIV_RUN | DIV_SELECT)) != (DIV_RUN | DIV_SELECT) ||
+	    ((v >> DIV_SHIFT) & mask) != div)
+		return (EIO);
+	if (restore != NULL)
+		return (clknode_set_parent_by_idx(restore, 1));
 	return (0);
 }
 
@@ -492,6 +526,9 @@ sgclk_register(struct sgclk_softc *sc, u_int id, const struct sgclk_def *d)
 	cn = clknode_get_softc(clk);
 	cn->sc = sc;
 	cn->def = *d;
+	cn->id = id;
+	if (d->type == MUX44 && !d->readonly)
+		sc->mux44[d->bit] = clk;
 	if (d->type == MUX && d->bit < nitems(sc->mux))
 		sc->mux[d->bit] = clk;
 	cn->def.name = clknode_get_name(clk);
@@ -688,7 +725,7 @@ SGCLK_DRIVER(sgrpgate, "sophgo,sg2042-rpgate", "SOPHGO SG2042 CPU gates",
 
 /*
  * The SG2044 top-level system controller also supplies the clock
- * generator's PLL inputs. Leave PLL programming to the firmware.
+ * generator's PLL inputs. Only the six main PLLs are programmable.
  */
 struct sg44pll_softc {
 	struct syscon_generic_softc syscon;
@@ -896,6 +933,193 @@ static const struct sgclk_def gen44[] = {
 	[CLK_GATE_PKA] = SG_GATE("pka", "div_pka", 48),
 };
 
+#define	SG44_STATUS	0x098
+#define	SG44_ENABLE	0x09c
+#define	SG44_LOCK(n)	(1U << (16 + (n)))
+#define	SG44_UPDATE(n)	(1U << (n))
+#define	SG44_VCOSEL	(3U << 16)
+#define	SG44_DIVISORS	0x00ffffffU
+#define	SG44_CALIBRATE	((1U << 24) | (2U << 27))
+#define	SG44_APPLY	(1U << 30)
+#define	SG44_PLL_MASK	(SG44_DIVISORS | (1U << 24) | (7U << 27) | SG44_APPLY)
+
+static bool
+sg44pll_ready(struct syscon *syscon, u_int pll)
+{
+	uint32_t status;
+
+	status = SYSCON_READ_4(syscon, SG44_STATUS);
+	return ((status & (SG44_LOCK(pll) | SG44_UPDATE(pll))) ==
+	    SG44_LOCK(pll));
+}
+
+static int
+sg44clk_set_mux(struct sgclk_node *cn, int idx)
+{
+	struct sgclk_softc *sc = cn->sc;
+	struct syscon *syscon;
+	uint32_t mask, reg, v;
+	u_int bit, pll;
+
+	bit = cn->def.bit;
+	if (cn->def.readonly || bit >= nitems(sc->mux44) ||
+	    (idx != 0 && idx != 1))
+		return (EINVAL);
+	syscon = sc->pll->syscon;
+	/* Status bits 0..5 are MPLL0..5, followed by FPLL0 and FPLL1. */
+	pll = idx == 0 ? 6 : (bit == 6 ? 7 : bit);
+	if (!sg44pll_ready(syscon, pll) ||
+	    (SYSCON_READ_4(syscon, SG44_ENABLE) & (1U << pll)) == 0)
+		return (EBUSY);
+
+	reg = gen44[2 * bit + idx].reg;
+	mask = 1U << bit;
+	mtx_lock(&sc->lock);
+	v = bus_read_4(sc->regs, reg);
+	if ((v & DIV_GATE) == 0) {
+		bus_write_4(sc->regs, reg, v | DIV_GATE);
+		fence();
+		if ((bus_read_4(sc->regs, reg) & DIV_GATE) == 0) {
+			mtx_unlock(&sc->lock);
+			return (EIO);
+		}
+	}
+	v = bus_read_4(sc->regs, CLKSEL) & ~mask;
+	bus_write_4(sc->regs, CLKSEL, idx ? v | mask : v);
+	fence();
+	v = bus_read_4(sc->regs, CLKSEL);
+	mtx_unlock(&sc->lock);
+	return (((v & mask) != 0) == idx ? 0 : EIO);
+}
+
+/* The two post-divider fields encode factors 1 through 8 as 0 through 7. */
+static int
+sg44pll_choose(uint64_t fin, uint64_t *freq, int flags, uint32_t *high,
+    uint32_t *low)
+{
+	uint64_t best, delta, diff, rate, vco;
+	u_int a, b, fb, ref;
+
+	if (fin != 25000000 || *freq < 25000000 || *freq > 3200000000ULL)
+		return (ERANGE);
+	delta = UINT64_MAX;
+	best = 0;
+	for (ref = 1; ref <= 63; ref++) {
+		for (fb = 8; fb <= 1066; fb++) {
+			vco = fin * fb / ref;
+			if (vco < 1600000000)
+				continue;
+			if (vco > 3200000000ULL)
+				break;
+			for (a = 1; a <= 8; a++) {
+				for (b = 1; b <= a; b++) {
+					rate = vco / (a * b);
+					if (rate > *freq &&
+					    !(flags & CLK_SET_ROUND_UP))
+						continue;
+					if (rate < *freq &&
+					    !(flags & CLK_SET_ROUND_DOWN))
+						continue;
+					diff = rate > *freq ? rate - *freq :
+					    *freq - rate;
+					if (diff >= delta)
+						continue;
+					*low = (vco < 2400000000ULL ? 2U : 3U)
+					    << 16;
+					*high = fb | (ref << 12) |
+					    ((a - 1) << 18) | ((b - 1) << 21);
+					if (diff == 0)
+						return (0);
+					best = rate;
+					delta = diff;
+				}
+			}
+		}
+	}
+	if (best == 0)
+		return (ERANGE);
+	*freq = best;
+	return (0);
+}
+
+static int
+sg44pll_program(struct sgclk_node *cn, uint32_t high, uint32_t low)
+{
+	struct syscon *syscon = cn->sc->syscon;
+	u_int pll = cn->id - CLK_MPLL0;
+	uint32_t reg = cn->def.reg;
+	sbintime_t deadline;
+	int error;
+
+	error = SYSCON_MODIFY_4(syscon, reg - 4, SG44_VCOSEL, low & SG44_VCOSEL);
+	if (error != 0)
+		return (error);
+	fence();
+	error = SYSCON_MODIFY_4(syscon, reg, SG44_PLL_MASK,
+	    (high & SG44_DIVISORS) | SG44_CALIBRATE | SG44_APPLY);
+	if (error != 0)
+		return (error);
+	fence();
+	deadline = sbinuptime() + 100 * SBT_1MS;
+	do {
+		if (sg44pll_ready(syscon, pll) &&
+		    ((SYSCON_READ_4(syscon, reg) ^ high) & SG44_DIVISORS) == 0)
+			return (0);
+		DELAY(1);
+	} while (sbinuptime() < deadline);
+	return (ETIMEDOUT);
+}
+
+/* The clock topology lock serializes mux, divider and PLL updates. */
+static int
+sg44pll_set_freq(struct sgclk_node *cn, uint64_t fin, uint64_t *freq, int flags)
+{
+	struct sgclk_softc *gen = cn->sc->generator;
+	struct syscon *syscon = cn->sc->syscon;
+	u_int pll = cn->id - CLK_MPLL0;
+	struct clknode *mux;
+	uint32_t high, low, oldhigh, oldlow, mask;
+	int error, parent, rv;
+
+	error = sg44pll_choose(fin, freq, flags, &high, &low);
+	if (error != 0 || (flags & CLK_SET_DRYRUN) != 0)
+		return (error);
+	if (gen == NULL || pll >= 6 || !sg44pll_ready(syscon, pll))
+		return (EBUSY);
+	mask = 1U << pll;
+	if ((SYSCON_READ_4(syscon, SG44_ENABLE) & mask) == 0)
+		return (EBUSY);
+	oldhigh = SYSCON_READ_4(syscon, cn->def.reg);
+	oldlow = SYSCON_READ_4(syscon, cn->def.reg - 4);
+	if ((oldhigh & SG44_DIVISORS) == high)
+		return (0);
+
+	mux = gen->mux44[pll];
+	parent = clknode_get_parent_idx(mux);
+	error = clknode_set_parent_by_idx(mux, 0);
+	if (error != 0)
+		return (error);
+	if ((bus_read_4(gen->regs, CLKSEL) & mask) != 0)
+		return (EIO);
+	error = SYSCON_MODIFY_4(syscon, SG44_ENABLE, mask, 0);
+	if (error != 0)
+		goto restore;
+	fence();
+	if ((SYSCON_READ_4(syscon, SG44_ENABLE) & mask) != 0)
+		return (EIO);
+	error = sg44pll_program(cn, high, low);
+	/* Keep the fixed input if neither configuration locks. */
+	if (error != 0 && sg44pll_program(cn, oldhigh, oldlow) != 0)
+		return (EIO);
+	rv = SYSCON_MODIFY_4(syscon, SG44_ENABLE, 0, mask);
+	fence();
+	if (rv != 0 || (SYSCON_READ_4(syscon, SG44_ENABLE) & mask) == 0)
+		return (EIO);
+restore:
+	rv = clknode_set_parent_by_idx(mux, parent);
+	return (error != 0 ? error : rv);
+}
+
 static int
 sg44clk_probe(device_t dev)
 {
@@ -911,15 +1135,30 @@ static int
 sg44clk_attach(device_t dev)
 {
 	struct sgclk_softc *sc = device_get_softc(dev);
+	struct sg44pll_softc *pll;
+	device_t provider;
+	phandle_t xref;
+	pcell_t *cells;
 	clk_t parent;
 	u_int i;
-	int error, rid;
+	int error, n, rid;
 
 	CTASSERT(nitems(gen44) == CLK_GATE_PKA + 1);
 	for (i = 0; i < nitems(gen44); i++) {
 		if (gen44[i].name == NULL)
 			return (EINVAL);
 	}
+	error = ofw_bus_parse_xref_list_alloc(ofw_bus_get_node(dev), "clocks",
+	    "#clock-cells", 0, &xref, &n, &cells);
+	if (error != 0)
+		return (error);
+	OF_prop_free(cells);
+	provider = OF_device_from_xref(xref);
+	if (n != 1 || provider == NULL ||
+	    device_get_driver(provider) != &sg44pll_driver)
+		return (ENXIO);
+	pll = device_get_softc(provider);
+	sc->pll = &pll->clocks;
 	for (i = 0; i < nitems(sg44_inputs); i++) {
 		error = clk_get_by_ofw_name(dev, 0, sg44_inputs[i], &parent);
 		if (error != 0)
@@ -941,7 +1180,10 @@ sg44clk_attach(device_t dev)
 	sc->dom = clkdom_create(dev);
 	for (i = 0; i < nitems(gen44); i++)
 		sgclk_register(sc, i, &gen44[i]);
-	return (clkdom_finit(sc->dom));
+	error = clkdom_finit(sc->dom);
+	if (error == 0)
+		sc->pll->generator = sc;
+	return (error);
 }
 
 static device_method_t sg44clk_methods[] = {
