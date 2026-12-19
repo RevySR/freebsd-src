@@ -8,3 +8,4 @@ riscv/spacemit/k3_apmu.c	optional k3_apmu syscon clk hwreset fdt
 riscv/spacemit/k3_pll.c		optional k3_apmu syscon clk hwreset fdt
 riscv/spacemit/k3_reset.c	optional k3_apmu syscon clk hwreset fdt
 riscv/spacemit/k3_power.c	optional k3_apmu syscon clk hwreset fdt
+riscv/spacemit/k3_pinctrl.c	optional k3_pinctrl fdt_pinctrl clk syscon fdt
