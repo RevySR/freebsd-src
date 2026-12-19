@@ -2634,6 +2634,7 @@ dev/nvme/nvme_test.c		optional nvme
 dev/nvme/nvme_util.c		optional nvme | scbus
 dev/nvme/nvme_if.m		standard
 dev/nvmem/nvmem.c		optional nvmem fdt
+dev/nvmem/onie_tlv.c		optional nvmem fdt
 dev/nvmem/nvmem_if.m		optional nvmem
 dev/nvmf/controller/ctl_frontend_nvmf.c		optional nvmft
 dev/nvmf/controller/nvmft_controller.c		optional nvmft

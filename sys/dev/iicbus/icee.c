@@ -36,6 +36,7 @@
 #include <sys/systm.h>
 #include <sys/bus.h>
 #include <sys/conf.h>
+#include <sys/endian.h>
 #include <sys/kernel.h>
 #include <sys/module.h>
 #include <sys/resource.h>
@@ -180,6 +181,22 @@ icee_init(struct icee_softc *sc)
 
 #if defined(FDT) && defined(DEV_NVMEM)
 static int
+icee_num_macs(SYSCTL_HANDLER_ARGS)
+{
+	device_t dev = arg1;
+	size_t len;
+	uint8_t count[2];
+	int val, error;
+
+	len = sizeof(count);
+	error = nvmem_onie_read(dev, "num-macs", 0, count, &len);
+	if (error != 0)
+		return (error);
+	val = be16dec(count);
+	return (sysctl_handle_int(oidp, &val, 0, req));
+}
+
+static int
 icee_nvmem_read(device_t dev, uint32_t off, uint32_t size, uint8_t *buf)
 {
 	struct icee_softc *sc = device_get_softc(dev);
@@ -223,6 +240,9 @@ icee_attach(device_t dev)
 	struct icee_softc *sc = device_get_softc(dev);
 	struct sysctl_ctx_list *ctx;
 	struct sysctl_oid_list *tree;
+#if defined(FDT) && defined(DEV_NVMEM)
+	phandle_t node, layout;
+#endif
 
 	sc->dev = dev;
 	sc->addr = iicbus_get_addr(dev);
@@ -239,13 +259,20 @@ icee_attach(device_t dev)
 	}
 	sc->cdev->si_drv1 = sc;
 #if defined(FDT) && defined(DEV_NVMEM)
-	if (ofw_bus_get_node(dev) > 0)
-		OF_device_register_xref(OF_xref_from_node(ofw_bus_get_node(dev)),
-		    dev);
+	node = ofw_bus_get_node(dev);
+	if (node > 0)
+		OF_device_register_xref(OF_xref_from_node(node), dev);
 #endif
 
 	ctx = device_get_sysctl_ctx(dev);
 	tree = SYSCTL_CHILDREN(device_get_sysctl_tree(dev));
+#if defined(FDT) && defined(DEV_NVMEM)
+	layout = node > 0 ? ofw_bus_find_child(node, "nvmem-layout") : 0;
+	if (layout > 0 && ofw_bus_node_is_compatible(layout, "onie,tlv-layout"))
+		SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "num_macs", CTLTYPE_INT |
+		    CTLFLAG_RD | CTLFLAG_MPSAFE, dev, 0, icee_num_macs,
+		    "I", "Number of MAC addresses in the ONIE table");
+#endif
 	SYSCTL_ADD_INT(ctx, tree, OID_AUTO, "address_size", CTLFLAG_RD,
 	    &sc->type, 0, "Memory array address size in bits");
 	SYSCTL_ADD_INT(ctx, tree, OID_AUTO, "device_size", CTLFLAG_RD,

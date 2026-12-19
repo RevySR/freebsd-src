@@ -36,34 +36,60 @@
 #include "nvmem.h"
 #include "nvmem_if.h"
 
+/* Cell arguments follow the phandle and do not count as cells. */
 static int
-nvmem_get_cell_node(phandle_t node, int idx, phandle_t *cell)
+nvmem_get_cell_node(phandle_t node, int idx, phandle_t *cell, uint32_t *arg)
 {
-	phandle_t *p_cell;
-	phandle_t cell_node;
-	int ncell;
+	pcell_t *list, nargs;
+	phandle_t target;
+	int n, i, error;
 
-	if (!OF_hasprop(node, "nvmem-cells") ||
-	    !OF_hasprop(node, "nvmem-cell-names"))
+	if (idx < 0)
+		return (EINVAL);
+	n = OF_getencprop_alloc_multi(node, "nvmem-cells", sizeof(*list),
+	    (void **)&list);
+	if (n <= 0)
 		return (ENOENT);
-
-	ncell = OF_getencprop_alloc_multi(node, "nvmem-cells", sizeof(*p_cell), (void **)&p_cell);
-	if (ncell <= 0)
-		return (ENOENT);
-
-	cell_node = OF_node_from_xref(p_cell[idx]);
-	if (cell_node == p_cell[idx]) {
-		if (bootverbose)
-			printf("nvmem_get_node: Cannot resolve phandle %x\n",
-			    p_cell[idx]);
-		OF_prop_free(p_cell);
-		return (ENOENT);
+	error = EINVAL;
+	for (i = 0; i < n; i += 1 + nargs) {
+		target = OF_node_from_xref(list[i]);
+		if (target <= 0 || target == list[i])
+			break;
+		nargs = 0;
+		if (OF_hasprop(target, "#nvmem-cell-cells") &&
+		    OF_getencprop(target, "#nvmem-cell-cells", &nargs,
+		    sizeof(nargs)) != sizeof(nargs))
+			break;
+		if (nargs > n - i - 1)
+			break;
+		if (idx-- != 0)
+			continue;
+		if (nargs > 1 || (nargs != 0 && arg == NULL))
+			break;
+		*cell = target;
+		if (arg != NULL)
+			*arg = nargs == 1 ? list[i + 1] : 0;
+		error = 0;
+		break;
 	}
+	OF_prop_free(list);
+	return (error);
+}
 
-	OF_prop_free(p_cell);
-	*cell = cell_node;
+static int
+nvmem_onie_cell(phandle_t cell, uint32_t arg, void *buf, size_t *size)
+{
+	device_t dev;
+	char name[64];
+	int n;
 
-	return (0);
+	dev = OF_device_from_xref(OF_xref_from_node(OF_parent(OF_parent(cell))));
+	if (dev == NULL)
+		return (ENODEV);
+	n = OF_getprop(cell, "name", name, sizeof(name));
+	if (n < 2 || n > sizeof(name) || name[n - 1] != '\0')
+		return (EINVAL);
+	return (nvmem_onie_read(dev, name, arg, buf, size));
 }
 
 /*
@@ -76,28 +102,14 @@ int
 nvmem_cell_get_by_ofw_idx(phandle_t node, int idx, device_t *provider,
     uint32_t *offset, uint32_t *size)
 {
-	phandle_t *cells, cell, xref;
+	phandle_t cell;
 	uint32_t reg[2];
 	device_t dev;
-	int ncells;
+	int error;
 
-	if (!OF_hasprop(node, "nvmem-cells"))
-		return (ENOENT);
-	ncells = OF_getencprop_alloc_multi(node, "nvmem-cells", sizeof(*cells),
-	    (void **)&cells);
-	if (ncells <= 0)
-		return (EINVAL);
-	if (idx < 0 || idx >= ncells) {
-		OF_prop_free(cells);
-		return (EINVAL);
-	}
-	xref = cells[idx];
-	OF_prop_free(cells);
-
-	/* OF_node_from_xref() returns xref if it cannot resolve it. */
-	cell = OF_node_from_xref(xref);
-	if (cell == xref)
-		return (EINVAL);
+	error = nvmem_get_cell_node(node, idx, &cell, NULL);
+	if (error != 0)
+		return (error);
 	if (!OF_hasprop(cell, "reg"))
 		return (ENOENT);
 	if (OF_getencprop(cell, "reg", reg, sizeof(reg)) != sizeof(reg))
@@ -132,16 +144,21 @@ int
 nvmem_get_cell_len(phandle_t node, const char *name)
 {
 	phandle_t cell_node;
-	uint32_t reg[2];
+	size_t len = 0;
+	uint32_t reg[2], arg;
 	int rv, idx;
 
 	rv = ofw_bus_find_string_index(node, "nvmem-cell-names", name, &idx);
 	if (rv != 0)
 		return (rv);
 
-	rv = nvmem_get_cell_node(node, idx, &cell_node);
+	rv = nvmem_get_cell_node(node, idx, &cell_node, &arg);
 	if (rv != 0)
 		return (rv);
+	if (ofw_bus_node_is_compatible(OF_parent(cell_node), "onie,tlv-layout")) {
+		rv = nvmem_onie_cell(cell_node, arg, NULL, &len);
+		return (rv == 0 ? (int)len : rv);
+	}
 
 	if (OF_getencprop(cell_node, "reg", reg, sizeof(reg)) != sizeof(reg)) {
 		if (bootverbose)
@@ -158,12 +175,14 @@ nvmem_read_cell_by_idx(phandle_t node, int idx, void *cell, size_t buflen)
 {
 	phandle_t cell_node;
 	device_t provider;
-	uint32_t reg[2];
+	uint32_t reg[2], arg;
 	int rv;
 
-	rv = nvmem_get_cell_node(node, idx, &cell_node);
+	rv = nvmem_get_cell_node(node, idx, &cell_node, &arg);
 	if (rv != 0)
 		return (rv);
+	if (ofw_bus_node_is_compatible(OF_parent(cell_node), "onie,tlv-layout"))
+		return (nvmem_onie_cell(cell_node, arg, cell, &buflen));
 
 	/* Validate the reg property */
 	if (OF_getencprop(cell_node, "reg", reg, sizeof(reg)) != sizeof(reg)) {
@@ -211,7 +230,7 @@ nvmem_write_cell_by_idx(phandle_t node, int idx, void *cell, size_t buflen)
 	uint32_t reg[2];
 	int rv;
 
-	rv = nvmem_get_cell_node(node, idx, &cell_node);
+	rv = nvmem_get_cell_node(node, idx, &cell_node, NULL);
 	if (rv != 0)
 		return (rv);
 
