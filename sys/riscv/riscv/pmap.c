@@ -5270,7 +5270,7 @@ pmap_change_attr_locked(void *addr, vm_size_t size, int mode)
 		if ((l1e & PTE_RWX) != 0) {
 			/* Unchanged. */
 			if ((l1e & mask) == bits) {
-				tmpva += L1_SIZE;
+				tmpva = (tmpva & ~L1_OFFSET) + L1_SIZE;
 				continue;
 			}
 
@@ -5297,7 +5297,7 @@ pmap_change_attr_locked(void *addr, vm_size_t size, int mode)
 		if ((l2e & PTE_RWX) != 0) {
 			/* Unchanged. */
 			if ((l2e & mask) == bits) {
-				tmpva += L2_SIZE;
+				tmpva = (tmpva & ~L2_OFFSET) + L2_SIZE;
 				continue;
 			}
 
