@@ -48,6 +48,7 @@
 #include <sys/socket.h>
 #include <sys/sockio.h>
 #include <sys/mbuf.h>
+#include <sys/sysctl.h>
 #include <machine/bus.h>
 
 #include <net/ethernet.h>
@@ -968,6 +969,77 @@ eqos_stop(struct eqos_softc *sc)
 }
 
 static void
+eqos_rx_error(struct eqos_softc *sc, uint32_t status, int length, int capacity)
+{
+	struct eqos_rx_errors *e = &sc->rx_errors;
+
+	/* Only the last descriptor contains the frame error status. */
+	if ((status & (EQOS_RDES3_FD | EQOS_RDES3_LD)) !=
+	    (EQOS_RDES3_FD | EQOS_RDES3_LD)) {
+		e->incomplete++;
+		if ((status & EQOS_RDES3_LD) == 0)
+			return;
+	}
+	if (length < ETHER_HDR_LEN + ETHER_CRC_LEN || length > capacity) {
+		e->last_length = length;
+		e->last_capacity = capacity;
+		if (length > capacity)
+			e->too_long++;
+		else
+			e->too_short++;
+	}
+	if ((status & EQOS_RDES3_CRC) != 0)
+		e->crc++;
+	if ((status & EQOS_RDES3_OE) != 0)
+		e->overflow++;
+	if ((status & EQOS_RDES3_GP) != 0)
+		e->giant++;
+	if ((status & EQOS_RDES3_WATCHDOG) != 0)
+		e->watchdog++;
+	if ((status & EQOS_RDES3_RE) != 0)
+		e->receive++;
+	if ((status & EQOS_RDES3_DRIBBLE) != 0)
+		e->dribble++;
+	if ((status & (EQOS_RDES3_ES | EQOS_RDES3_CRC | EQOS_RDES3_OE |
+	    EQOS_RDES3_GP | EQOS_RDES3_WATCHDOG | EQOS_RDES3_RE |
+	    EQOS_RDES3_DRIBBLE)) == EQOS_RDES3_ES)
+		e->other++;
+}
+
+static void
+eqos_rx_sysctls(struct eqos_softc *sc)
+{
+	struct sysctl_ctx_list *ctx;
+	struct sysctl_oid *node;
+
+	ctx = device_get_sysctl_ctx(sc->dev);
+	node = SYSCTL_ADD_NODE(ctx,
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(sc->dev)), OID_AUTO,
+	    "rx_errors", CTLFLAG_RD | CTLFLAG_MPSAFE, NULL,
+	    "Receive error counters");
+#define	EQOS_RX_STAT(name, desc)					\
+	SYSCTL_ADD_U64(ctx, SYSCTL_CHILDREN(node), OID_AUTO, #name,	\
+	    CTLFLAG_RD, &sc->rx_errors.name, 0, desc)
+	EQOS_RX_STAT(crc, "Frames with a CRC error");
+	EQOS_RX_STAT(overflow, "Frames with a receive FIFO overflow");
+	EQOS_RX_STAT(giant, "Giant frames");
+	EQOS_RX_STAT(watchdog, "Receive watchdog timeouts");
+	EQOS_RX_STAT(receive, "Frames with a receive error indication");
+	EQOS_RX_STAT(dribble, "Frames with a dribble error");
+	EQOS_RX_STAT(too_short, "Frames shorter than the header and FCS");
+	EQOS_RX_STAT(too_long, "Frames larger than the receive buffer");
+	EQOS_RX_STAT(incomplete, "Incomplete frame descriptors");
+	EQOS_RX_STAT(other, "Other receive error indications");
+#undef EQOS_RX_STAT
+	SYSCTL_ADD_UINT(ctx, SYSCTL_CHILDREN(node), OID_AUTO, "last_length",
+	    CTLFLAG_RD, &sc->rx_errors.last_length, 0,
+	    "Length reported for the last invalid frame in bytes");
+	SYSCTL_ADD_UINT(ctx, SYSCTL_CHILDREN(node), OID_AUTO, "last_capacity",
+	    CTLFLAG_RD, &sc->rx_errors.last_capacity, 0,
+	    "Buffer size for the last invalid frame in bytes");
+}
+
+static void
 eqos_rxintr(struct eqos_queue *q)
 {
 	struct eqos_softc *sc = q->sc;
@@ -999,6 +1071,7 @@ eqos_rxintr(struct eqos_queue *q)
 		    (rdes3 & (EQOS_RDES3_FD | EQOS_RDES3_LD)) !=
 		    (EQOS_RDES3_FD | EQOS_RDES3_LD) ||
 		    length < ETHER_HDR_LEN + ETHER_CRC_LEN || length > m->m_len) {
+			eqos_rx_error(sc, rdes3, length, m->m_len);
 			if_inc_counter(ifp, IFCOUNTER_IERRORS, 1);
 			m = NULL;
 		} else {
@@ -1618,6 +1691,7 @@ eqos_attach(device_t dev)
 		if_sethwtsomaxsegsize(ifp, MCLBYTES);
 	}
 	if_setcapenable(ifp, if_getcapabilities(ifp));
+	eqos_rx_sysctls(sc);
 	eqos_ptp_attach(sc);
 	eqos_hwassist(ifp);
 

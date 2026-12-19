@@ -327,6 +327,8 @@
 #define	EQOS_RDES3_ES				(1U << 15)
 #define	EQOS_RDES3_GP				(1U << 23)
 #define	EQOS_RDES3_OE				(1U << 21)
+#define	EQOS_RDES3_WATCHDOG			(1U << 22)
+#define	EQOS_RDES3_DRIBBLE			(1U << 19)
 #define	EQOS_RDES3_RE				(1U << 20)
 #define	EQOS_RDES3_LENGTH_MASK			0x7FFFU
 

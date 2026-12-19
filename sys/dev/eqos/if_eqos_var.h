@@ -84,6 +84,21 @@ struct eqos_queue {
 	bus_dmamap_t		rx_spare;
 };
 
+struct eqos_rx_errors {
+	uint64_t		crc;
+	uint64_t		overflow;
+	uint64_t		giant;
+	uint64_t		watchdog;
+	uint64_t		receive;
+	uint64_t		dribble;
+	uint64_t		too_short;
+	uint64_t		too_long;
+	uint32_t		last_length;
+	uint32_t		last_capacity;
+	uint64_t		incomplete;
+	uint64_t		other;
+};
+
 struct eqos_softc {
 	device_t		dev;
 	struct resource 	*res[EQOS_RES_COUNT];
@@ -119,6 +134,7 @@ struct eqos_softc {
 	struct mtx		lock;
 	struct callout		callout;
 
+	struct eqos_rx_errors	rx_errors;
 	struct eqos_queue	*queues;
 	u_int			nqueues;
 	uint32_t		txfifo;
