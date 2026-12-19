@@ -2,12 +2,42 @@
 /* Copyright(c) 2021-2023  Realtek Corporation
  */
 
+#if !defined(__FreeBSD__) || defined(CONFIG_ACPI)
 #include <linux/acpi.h>
 #include <linux/uuid.h>
+#endif
 
 #include "acpi.h"
 #include "debug.h"
 
+#if defined(__FreeBSD__) && !defined(CONFIG_ACPI)
+/* Use the same fallbacks as a system without these ACPI methods. */
+int rtw89_acpi_evaluate_dsm(struct rtw89_dev *rtwdev,
+			    enum rtw89_acpi_dsm_func func,
+			    struct rtw89_acpi_dsm_result *res)
+{
+	return -ENOENT;
+}
+
+int rtw89_acpi_evaluate_rtag(struct rtw89_dev *rtwdev,
+			     struct rtw89_acpi_rtag_result *res)
+{
+	return -ENOENT;
+}
+
+int rtw89_acpi_evaluate_sar(struct rtw89_dev *rtwdev,
+			    struct rtw89_sar_cfg_acpi *cfg)
+{
+	return -ENOENT;
+}
+
+int rtw89_acpi_evaluate_dynamic_sar_indicator(struct rtw89_dev *rtwdev,
+					      struct rtw89_sar_cfg_acpi *cfg,
+					      bool *changed)
+{
+	return -ENOENT;
+}
+#else
 static const guid_t rtw89_guid = GUID_INIT(0xD2A8C3E8, 0x4B69, 0x4F00,
 					   0x82, 0xBD, 0xFE, 0x86,
 					   0x07, 0x80, 0x3A, 0xA7);
@@ -440,6 +470,8 @@ out:
 	return ret;
 }
 
+#endif
+
 enum rtw89_acpi_sar_subband rtw89_acpi_sar_get_subband(struct rtw89_dev *rtwdev,
 						       u32 center_freq)
 {
@@ -513,6 +545,7 @@ enum rtw89_band rtw89_acpi_sar_subband_to_band(struct rtw89_dev *rtwdev,
 	}
 }
 
+#if !defined(__FreeBSD__) || defined(CONFIG_ACPI)
 static u8 rtw89_acpi_sar_rfpath_to_hp_antidx(enum rtw89_rf_path rfpath)
 {
 	switch (rfpath) {
@@ -1287,3 +1320,4 @@ recognized:
 	ind->enable_sync = fetch_indicator;
 	return 0;
 }
+#endif

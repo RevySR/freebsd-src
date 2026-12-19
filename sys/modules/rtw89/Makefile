@@ -63,8 +63,8 @@ CFLAGS+=	-DCONFIG_PM=${RTW89_CONFIG_PM}
 CFLAGS+=	-DCONFIG_RTW89_DEBUGFS
 .endif
 
+SRCS+=	acpi.c
 .if defined(RTW89_CONFIG_ACPI) && ${RTW89_CONFIG_ACPI} > 0
-SRCS.DEV_ACPI+=	acpi.c
 CFLAGS+=	-DCONFIG_ACPI
 .endif
 # This needs to always stay on for the LinuxKPI header file.

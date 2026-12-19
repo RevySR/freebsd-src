@@ -572,10 +572,7 @@ SUBDIR+=	linux_common
     ${MACHINE_CPUARCH} == "riscv"
 _iwlwifi=	iwlwifi
 _rtw88=		rtw88
-# rtw89 currently cannot be compiled without ACPI (seems also broken in Linux).
-.if ${KERN_OPTS:MDEV_ACPI}
 _rtw89=		rtw89
-.endif
 .endif
 
 .if ${MACHINE_CPUARCH} != "arm"
