@@ -31,6 +31,7 @@
 #include "syscon_if.h"
 #include "k3_ccu.h"
 #include "k3_pcie.h"
+#include "k3_power.h"
 
 struct k3_ccu {
 	struct syscon_generic_softc syscon;
@@ -929,6 +930,7 @@ k3_attach(device_t dev, enum k3_unit u)
 		break;
 	case K3_APMU:
 		k3_apmu(sc, ext[3]);
+		k3_power_attach(dev, sc->syscon.syscon);
 		break;
 	case K3_DCIU:
 		k3_dciu(sc);
