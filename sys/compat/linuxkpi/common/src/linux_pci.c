@@ -58,6 +58,9 @@
 #include <vm/pmap.h>
 
 #include <machine/bus.h>
+#ifdef __riscv
+#include <machine/cpufunc.h>
+#endif
 #include <machine/resource.h>
 
 #include <dev/pci/pcivar.h>
@@ -260,7 +263,7 @@ int
 linux_dma_tag_init_coherent(struct device *dev, u64 dma_mask)
 {
 	struct linux_dma_priv *priv;
-	int error;
+	int error, flags;
 
 	priv = dev->dma_priv;
 
@@ -272,6 +275,11 @@ linux_dma_tag_init_coherent(struct device *dev, u64 dma_mask)
 	}
 
 	priv->dma_coherent_mask = dma_mask;
+	flags = 0;
+#ifdef __riscv
+	if (dcache_line_size > 1)
+		flags = BUS_DMA_COHERENT;
+#endif
 
 	error = bus_dma_tag_create(bus_get_dma_tag(dev->bsddev),
 	    1, 0,			/* alignment, boundary */
@@ -281,7 +289,7 @@ linux_dma_tag_init_coherent(struct device *dev, u64 dma_mask)
 	    BUS_SPACE_MAXSIZE,		/* maxsize */
 	    1,				/* nsegments */
 	    BUS_SPACE_MAXSIZE,		/* maxsegsz */
-	    0,				/* flags */
+	    flags,				/* flags */
 	    NULL, NULL,			/* lockfunc, lockfuncarg */
 	    &priv->dmat_coherent);
 	return (-error);
@@ -1847,10 +1855,11 @@ linux_dma_trie_free(struct pctrie *ptree, void *node)
 PCTRIE_DEFINE(LINUX_DMA, lkpi_dma_obj, dma_addr, linux_dma_trie_alloc,
     linux_dma_trie_free);
 
-#if defined(__amd64__) || defined(__aarch64__) || defined(__powerpc64__)
+#if defined(__amd64__) || defined(__aarch64__) || defined(__powerpc64__) || \
+    defined(__riscv)
 static dma_addr_t
 linux_dma_map_phys_common(struct device *dev, vm_paddr_t phys, size_t len,
-    bus_dma_tag_t dmat)
+    bus_dma_tag_t dmat, int flags)
 {
 	struct linux_dma_priv *priv;
 	struct lkpi_dma_obj *obj;
@@ -1859,7 +1868,7 @@ linux_dma_map_phys_common(struct device *dev, vm_paddr_t phys, size_t len,
 
 	priv = dev->dma_priv;
 
-#ifndef __powerpc64__
+#if !defined(__powerpc64__) && !defined(__riscv)
 	/*
 	 * If the resultant mapping will be entirely 1:1 with the
 	 * physical address, short-circuit the remainder of the
@@ -1885,8 +1894,12 @@ linux_dma_map_phys_common(struct device *dev, vm_paddr_t phys, size_t len,
 
 	nseg = -1;
 	error = _bus_dmamap_load_phys(obj->dmat, obj->dmamap, phys, len,
-	    BUS_DMA_NOWAIT, &seg, &nseg);
+	    BUS_DMA_NOWAIT | flags, &seg, &nseg);
 	if (error != 0) {
+#ifdef __riscv
+		/* Free any partial bounce reservation made by the raw loader. */
+		bus_dmamap_unload(obj->dmat, obj->dmamap);
+#endif
 		bus_dmamap_destroy(obj->dmat, obj->dmamap);
 		DMA_PRIV_UNLOCK(priv);
 		uma_zfree(lkpi_dma_obj_zone, obj);
@@ -1917,7 +1930,7 @@ linux_dma_map_phys_common(struct device *dev, vm_paddr_t phys, size_t len,
 #else
 static dma_addr_t
 linux_dma_map_phys_common(struct device *dev __unused, vm_paddr_t phys,
-    size_t len __unused, bus_dma_tag_t dmat __unused)
+    size_t len __unused, bus_dma_tag_t dmat __unused, int flags __unused)
 {
 	return (phys);
 }
@@ -1929,9 +1942,14 @@ lkpi_dma_map_phys(struct device *dev, vm_paddr_t phys, size_t len,
 {
 	struct linux_dma_priv *priv;
 	dma_addr_t dma;
+	int flags = 0;
 
+#ifdef __riscv
+	if (direction == DMA_TO_DEVICE)
+		flags |= BUS_DMA_NOWRITE;
+#endif
 	priv = dev->dma_priv;
-	dma = linux_dma_map_phys_common(dev, phys, len, priv->dmat);
+	dma = linux_dma_map_phys_common(dev, phys, len, priv->dmat, flags);
 	if (dma_mapping_error(dev, dma))
 		return (dma);
 
@@ -1948,7 +1966,8 @@ linux_dma_map_phys(struct device *dev, vm_paddr_t phys, size_t len)
 	return (lkpi_dma_map_phys(dev, phys, len, DMA_NONE, 0));
 }
 
-#if defined(__amd64__) || defined(__aarch64__) || defined(__powerpc64__)
+#if defined(__amd64__) || defined(__aarch64__) || defined(__powerpc64__) || \
+    defined(__riscv)
 void
 lkpi_dma_unmap(struct device *dev, dma_addr_t dma_addr, size_t len,
     enum dma_data_direction direction, unsigned long attrs)
@@ -2016,6 +2035,7 @@ linux_dma_alloc_coherent(struct device *dev, size_t size,
 {
 	struct linux_dma_priv *priv;
 	vm_paddr_t high;
+	vm_memattr_t attr;
 	size_t align;
 	void *mem;
 
@@ -2033,15 +2053,21 @@ linux_dma_alloc_coherent(struct device *dev, size_t size,
 	align = PAGE_SIZE << get_order(size);
 	/* Always zero the allocation. */
 	flag |= M_ZERO;
+	attr = VM_MEMATTR_DEFAULT;
+#ifdef __riscv
+	/* Coherent rings have no per-transfer synchronization calls. */
+	if (dcache_line_size > 1)
+		attr = VM_MEMATTR_UNCACHEABLE;
+#endif
 	mem = kmem_alloc_contig(size, flag & GFP_NATIVE_MASK, 0, high,
-	    align, 0, VM_MEMATTR_DEFAULT);
+	    align, 0, attr);
 	if (mem == NULL) {
 		*dma_handle = 0;
 		return (NULL);
 	}
 
 	*dma_handle = linux_dma_map_phys_common(dev, vtophys(mem), size,
-	    priv->dmat_coherent);
+	    priv->dmat_coherent, 0);
 	if (*dma_handle == 0) {
 		kmem_free(mem, size);
 		mem = NULL;
