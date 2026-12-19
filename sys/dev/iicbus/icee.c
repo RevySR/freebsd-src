@@ -30,6 +30,7 @@
  */
 
 #include "opt_platform.h"
+#include "opt_nvmem.h"
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -52,6 +53,10 @@
 #include <dev/iicbus/iicbus.h>
 
 #include "iicbus_if.h"
+#if defined(FDT) && defined(DEV_NVMEM)
+#include <dev/nvmem/nvmem.h>
+#include "nvmem_if.h"
+#endif
 
 /*
  * AT24 parts have a "write page size" that differs per-device, and a "read page
@@ -173,6 +178,45 @@ icee_init(struct icee_softc *sc)
 	return (0);
 }
 
+#if defined(FDT) && defined(DEV_NVMEM)
+static int
+icee_nvmem_read(device_t dev, uint32_t off, uint32_t size, uint8_t *buf)
+{
+	struct icee_softc *sc = device_get_softc(dev);
+	uint8_t addr[2];
+	struct iic_msg msgs[] = {
+		{ 0, IIC_M_WR | IIC_M_NOSTOP, 0, addr },
+		{ 0, IIC_M_RD, 0, NULL },
+	};
+	uint32_t n;
+	int error;
+
+	if (off > sc->size || size > sc->size - off)
+		return (EINVAL);
+	while (size != 0) {
+		n = MIN(size, MAX_RD_SZ - off % MAX_RD_SZ);
+		msgs[0].len = sc->type / 8;
+		if (sc->type == 8)
+			addr[0] = off;
+		else {
+			addr[0] = off >> 8;
+			addr[1] = off;
+		}
+		msgs[0].slave = sc->addr | ((off >> sc->type) << 1);
+		msgs[1].slave = msgs[0].slave;
+		msgs[1].len = n;
+		msgs[1].buf = buf;
+		error = iicbus_transfer_excl(dev, msgs, nitems(msgs), IIC_WAIT);
+		if (error != 0)
+			return (iic2errno(error));
+		off += n;
+		buf += n;
+		size -= n;
+	}
+	return (0);
+}
+#endif
+
 static int
 icee_attach(device_t dev)
 {
@@ -194,6 +238,11 @@ icee_attach(device_t dev)
 		return (ENOMEM);
 	}
 	sc->cdev->si_drv1 = sc;
+#if defined(FDT) && defined(DEV_NVMEM)
+	if (ofw_bus_get_node(dev) > 0)
+		OF_device_register_xref(OF_xref_from_node(ofw_bus_get_node(dev)),
+		    dev);
+#endif
 
 	ctx = device_get_sysctl_ctx(dev);
 	tree = SYSCTL_CHILDREN(device_get_sysctl_tree(dev));
@@ -212,6 +261,11 @@ icee_detach(device_t dev)
 {
 	struct icee_softc *sc = device_get_softc(dev);
 
+#if defined(FDT) && defined(DEV_NVMEM)
+	if (ofw_bus_get_node(dev) > 0)
+		OF_device_register_xref(OF_xref_from_node(ofw_bus_get_node(dev)),
+		    NULL);
+#endif
 	destroy_dev(sc->cdev);
 	return (0);
 }
@@ -341,6 +395,9 @@ icee_write(struct cdev *dev, struct uio *uio, int ioflag)
 }
 
 static device_method_t icee_methods[] = {
+#if defined(FDT) && defined(DEV_NVMEM)
+	DEVMETHOD(nvmem_read,		icee_nvmem_read),
+#endif
 	DEVMETHOD(device_probe,		icee_probe),
 	DEVMETHOD(device_attach,	icee_attach),
 	DEVMETHOD(device_detach,	icee_detach),
@@ -354,7 +411,13 @@ static driver_t icee_driver = {
 	sizeof(struct icee_softc),
 };
 
+#if defined(FDT) && defined(DEV_NVMEM)
+/* Firmware-described cells may be needed by devices at the default pass. */
+EARLY_DRIVER_MODULE(icee, iicbus, icee_driver, 0, 0,
+    BUS_PASS_SUPPORTDEV + BUS_PASS_ORDER_LAST);
+#else
 DRIVER_MODULE(icee, iicbus, icee_driver, 0, 0);
+#endif
 MODULE_VERSION(icee, 1);
 MODULE_DEPEND(icee, iicbus, 1, 1, 1);
 IICBUS_FDT_PNP_INFO(compat_data);
