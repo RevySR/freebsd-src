@@ -5156,6 +5156,27 @@ pmap_change_attr(void *va, vm_size_t size, int mode)
 	return (error);
 }
 
+/*
+ * Order accesses through the previous mapping against accesses using
+ * the new cacheability.  Svpbmt requires the same sequence when a page
+ * returns to its original memory type.
+ */
+static void
+pmap_sync_pbmt(vm_offset_t va, vm_size_t size, pt_entry_t pte, pt_entry_t bits)
+{
+	pt_entry_t old;
+
+	if (memattr_mask != PTE_MA_MASK)
+		return;
+	old = pte & PTE_MA_MASK;
+	if ((old == PTE_MA_NONE && bits == PTE_MA_NC) ||
+	    (old == PTE_MA_NC && bits == PTE_MA_NONE)) {
+		fence();
+		cpu_dcache_wbinv_range((void *)va, size);
+		fence();
+	}
+}
+
 static int
 pmap_change_attr_locked(void *addr, vm_size_t size, int mode)
 {
@@ -5253,6 +5274,7 @@ pmap_change_attr_locked(void *addr, vm_size_t size, int mode)
 				continue;
 			}
 
+			pmap_sync_pbmt(tmpva, L1_SIZE, l1e, bits);
 			l1e &= ~mask;
 			l1e |= bits;
 			pmap_store(l1, l1e);
@@ -5279,6 +5301,7 @@ pmap_change_attr_locked(void *addr, vm_size_t size, int mode)
 				continue;
 			}
 
+			pmap_sync_pbmt(tmpva, L2_SIZE, l2e, bits);
 			l2e &= ~mask;
 			l2e |= bits;
 			pmap_store(l2, l2e);
@@ -5305,6 +5328,7 @@ pmap_change_attr_locked(void *addr, vm_size_t size, int mode)
 			continue;
 		}
 
+		pmap_sync_pbmt(tmpva, PAGE_SIZE, l3e, bits);
 		l3e &= ~mask;
 		l3e |= bits;
 		pmap_store(l3, l3e);
@@ -5322,7 +5346,8 @@ pmap_change_attr_locked(void *addr, vm_size_t size, int mode)
 
 	if (anychanged) {
 		pmap_invalidate_range(kernel_pmap, base, tmpva);
-		if (mode == VM_MEMATTR_UNCACHEABLE)
+		if (memattr_mask != PTE_MA_MASK &&
+		    mode == VM_MEMATTR_UNCACHEABLE)
 			cpu_dcache_wbinv_range((void *)base, size);
 	}
 
