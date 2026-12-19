@@ -1,0 +1,107 @@
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.\" Copyright (c) 2026 Han Gao <gaohan@iscas.ac.cn>
+.\"
+.Dd December 19, 2026
+.Dt EQOS 4
+.Os
+.Sh NAME
+.Nm eqos
+.Nd Synopsys DesignWare Ethernet Quality-of-Service driver
+.Sh SYNOPSIS
+.Cd "device miibus"
+.Cd "device eqos"
+.Sh DESCRIPTION
+The
+.Nm
+driver supports DesignWare Ethernet Quality-of-Service controllers.
+It uses the device tree to identify the controller and its PHY.
+The available features depend on the MAC and its platform resources.
+.Ss Hardware timestamps
+On controllers with a supported PTP reference clock and timestamp unit,
+.Nm
+initializes the MAC clock from system time when the interface starts.
+The MAC clock runs independently of the system clock.
+Bringing the interface down and up resets the MAC time and reapplies the
+configured frequency adjustment.
+.Pp
+To enable hardware timestamps for received packets, use
+.Xr ifconfig 8
+with the
+.Cm hwrxtstmp
+option.
+This consumes an additional receive descriptor for each timestamp.
+The driver converts hardware timestamps to time since boot for use by
+.Xr bpf 4
+and datagram sockets.
+Applications that request
+.Dv SO_TIMESTAMP
+can check the
+.Dv ST_INFO_HW
+flag in the
+.Dv SCM_TIME_INFO
+control message to identify hardware timestamps.
+.Pp
+Transmit timestamping is available to
+.Xr bpf 4
+listeners through the
+.Va tx_timestamp_bpf
+setting.
+Both receive and transmit timestamping are off by default.
+.Sh SYSCTL VARIABLES
+The following variables are available under
+.Va dev.eqos Ns \&. Ns Ar unit
+when the driver supports the MAC clock.
+.Bl -tag -width "tx_timestamp_bpf"
+.It Va ptp_clock
+Reference clock frequency in Hz.
+.It Va ptp_time
+Read or set the MAC clock in nanoseconds since the Unix epoch.
+The hardware seconds field is 32 bits wide.
+.It Va ptp_adjust
+Write a signed number of nanoseconds to step the MAC clock.
+Reading this variable returns zero.
+.It Va ptp_ppb
+Frequency adjustment in parts per billion relative to the nominal rate.
+A positive value speeds up the MAC clock.
+Write zero to restore the nominal rate.
+.It Va rx_timestamps
+Number of packets that received hardware timestamps.
+.It Va rx_stamp_missed
+Number of packets for which the requested receive timestamp was unavailable.
+.It Va tx_timestamp_bpf
+Set to 1 to defer the outgoing capture tap until transmit completion
+and use the hardware timestamp when available.
+Packets using TCP segmentation offload retain the normal capture time.
+Set to 0 to restore capture at submission.
+.It Va tx_timestamps
+Number of outgoing packets captured with a hardware timestamp.
+.It Va tx_stamp_missed
+Number of outgoing packets for which the driver requested a timestamp
+and fell back to software capture time.
+.El
+.Sh EXAMPLES
+Enable receive and transmit timestamps on the first interface.
+.Bd -literal -offset indent
+ifconfig eqos0 hwrxtstmp
+sysctl dev.eqos.0.tx_timestamp_bpf=1
+.Ed
+.Pp
+Inspect the clock and timestamp counters.
+.Bd -literal -offset indent
+sysctl dev.eqos.0.ptp_time
+sysctl dev.eqos.0.rx_timestamps dev.eqos.0.tx_timestamps
+.Ed
+.Pp
+Disable packet timestamping.
+.Bd -literal -offset indent
+ifconfig eqos0 -hwrxtstmp
+sysctl dev.eqos.0.tx_timestamp_bpf=0
+.Ed
+.Sh SEE ALSO
+.Xr getsockopt 2 ,
+.Xr recvmsg 2 ,
+.Xr bpf 4 ,
+.Xr miibus 4 ,
+.Xr ifconfig 8 ,
+.Xr sysctl 8
