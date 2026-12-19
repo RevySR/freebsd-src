@@ -101,6 +101,8 @@ struct eqos_softc {
 	uint32_t		axi_rd_limit;
 	uint32_t		csr_clock;
 	uint32_t		csr_clock_range;
+	uint32_t		ptp_clock;
+	struct eqos_ptp		*ptp;
 	uint32_t		hw_feature[4];
 	bool			link_up;
 
@@ -125,6 +127,17 @@ struct eqos_softc {
 	bool			tso;
 	bool			reset_pending;
 };
+
+#define	EQOS_WATCHDOG_TIMEOUT_SECS	3
+
+#define	EQOS_LOCK(sc)		mtx_lock(&(sc)->lock)
+#define	EQOS_UNLOCK(sc)		mtx_unlock(&(sc)->lock)
+#define	EQOS_ASSERT_LOCKED(sc)	mtx_assert(&(sc)->lock, MA_OWNED)
+
+void eqos_ptp_attach(struct eqos_softc *);
+void eqos_ptp_detach(struct eqos_softc *);
+void eqos_ptp_start(struct eqos_softc *);
+void eqos_ptp_stop(struct eqos_softc *);
 
 DECLARE_CLASS(eqos_driver);
 int eqos_attach(device_t);

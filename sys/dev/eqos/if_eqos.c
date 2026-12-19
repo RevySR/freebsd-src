@@ -48,7 +48,6 @@
 #include <sys/socket.h>
 #include <sys/sockio.h>
 #include <sys/mbuf.h>
-#include <sys/systm.h>
 #include <machine/bus.h>
 
 #include <net/ethernet.h>
@@ -97,15 +96,9 @@
 #define	RX_NEXT(n)		(((n) + 1) % RX_DESC_COUNT)
 
 #define	MII_BUSY_RETRY		1000
-#define	WATCHDOG_TIMEOUT_SECS	3
-
-#define	EQOS_LOCK(sc)		mtx_lock(&(sc)->lock)
-#define	EQOS_UNLOCK(sc)		mtx_unlock(&(sc)->lock)
-#define	EQOS_ASSERT_LOCKED(sc)	mtx_assert(&(sc)->lock, MA_OWNED)
 
 #define	RD4(sc, o)		bus_read_4(sc->res[EQOS_RES_MEM], (o))
 #define	WR4(sc, o, v)		bus_write_4(sc->res[EQOS_RES_MEM], (o), (v))
-
 
 #define	DMA_REG(q, r)	((r) + 0x80 * (q)->index)
 #define	MTL_REG(q, r)	((r) + 0x40 * (q)->index)
@@ -743,16 +736,18 @@ eqos_init(void *if_softc)
 	uint32_t val, enable, map, prio;
 	u_int i, shift;
 
-	if (if_getdrvflags(ifp) & IFF_DRV_RUNNING)
-		return;
-
 	EQOS_LOCK(sc);
+	if ((if_getdrvflags(ifp) & IFF_DRV_RUNNING) != 0) {
+		EQOS_UNLOCK(sc);
+		return;
+	}
 
 	if (sc->reset_pending && eqos_reset_queues(sc) != 0) {
 		device_printf(sc->dev, "DMA reset timed out\n");
 		EQOS_UNLOCK(sc);
 		return;
 	}
+	eqos_ptp_start(sc);
 	enable = map = prio = 0;
 	for (i = 0; i < sc->nqueues; i++) {
 		q = &sc->queues[i];
@@ -873,7 +868,7 @@ eqos_start_locked(if_t ifp)
 		/* Start and run TX DMA */
 		WR4(sc, DMA_REG(q, GMAC_DMA_CHAN0_TX_END_ADDR),
 		    (uint32_t)q->tx.desc_ring_paddr + DESC_OFFSET(q->tx.head));
-		q->tx_watchdog = WATCHDOG_TIMEOUT_SECS;
+		q->tx_watchdog = EQOS_WATCHDOG_TIMEOUT_SECS;
 	}
 }
 
@@ -946,6 +941,7 @@ eqos_stop(struct eqos_softc *sc)
 	val &= ~GMAC_MAC_CONFIGURATION_TE;
 	WR4(sc, GMAC_MAC_CONFIGURATION, val);
 
+	eqos_ptp_stop(sc);
 	if (sc->nqueues > 1 || sc->tso) {
 		sc->reset_pending = true;
 		error = eqos_reset_queues(sc);
@@ -1593,6 +1589,7 @@ eqos_attach(device_t dev)
 		if_sethwtsomaxsegsize(ifp, MCLBYTES);
 	}
 	if_setcapenable(ifp, if_getcapabilities(ifp));
+	eqos_ptp_attach(sc);
 	eqos_hwassist(ifp);
 
 	/* Attach MII driver */
@@ -1690,6 +1687,7 @@ eqos_detach(device_t dev)
 
 	bus_generic_detach(dev);
 
+	eqos_ptp_detach(sc);
 	if (sc->ifp)
 		if_free(sc->ifp);
 

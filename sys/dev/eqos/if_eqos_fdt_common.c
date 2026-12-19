@@ -121,6 +121,8 @@ eqos_fdt_get_resources(device_t dev, struct eqos_softc *sc,
 		goto fail;
 	}
 	sc->csr_clock = freq;
+	if (clk_get_freq(res->ptp, &freq) == 0 && freq <= UINT32_MAX)
+		sc->ptp_clock = freq;
 	return (0);
 fail:
 	eqos_fdt_release(res);

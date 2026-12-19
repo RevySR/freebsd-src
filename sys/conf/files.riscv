@@ -8,6 +8,7 @@ dev/cpufreq/cpufreq_dt.c	optional	cpufreq fdt
 dev/cpufreq/cpufreq_dt_vendor_if.m	optional	cpufreq fdt
 dev/eqos/if_eqos.c			optional	eqos
 dev/eqos/if_eqos_if.m			optional	eqos
+dev/eqos/if_eqos_ptp.c			optional	eqos
 dev/eqos/if_eqos_fdt_common.c	optional	eqos fdt clk gpio hwreset
 dev/ofw/ofw_pci.c		optional 	pci fdt
 dev/ofw/ofw_pcib.c		optional 	pci fdt

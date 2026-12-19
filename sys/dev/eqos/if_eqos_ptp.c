@@ -1,0 +1,290 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Han Gao <gaohan@iscas.ac.cn>
+ */
+
+/* DesignWare GMAC4 timestamp unit. */
+#include "opt_platform.h"
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/bus.h>
+#include <sys/endian.h>
+#include <sys/kernel.h>
+#include <sys/malloc.h>
+#include <sys/mbuf.h>
+#include <sys/mutex.h>
+#include <sys/rman.h>
+#include <sys/socket.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <machine/bus.h>
+
+#include <net/if.h>
+#include <net/if_var.h>
+#include <net/if_media.h>
+
+#include <dev/eqos/if_eqos_var.h>
+
+#define	RD4(sc, o)		bus_read_4(sc->res[EQOS_RES_MEM], (o))
+#define	WR4(sc, o, v)		bus_write_4(sc->res[EQOS_RES_MEM], (o), (v))
+
+struct eqos_ptp {
+	struct sysctl_ctx_list	ctx;
+	uint32_t		increment;
+	uint32_t		addend;
+	int			ppb;
+	bool			running;
+};
+
+#define	EQOS_NSEC		1000000000ULL
+#define	EQOS_PTP_CMD_POLLS	10000
+#define	EQOS_PTP_CMD_POLL_US	10
+#define	PTP_BASE	(GMAC_TCR_TSENA | GMAC_TCR_TSCFUPDT | GMAC_TCR_TSCTRLSSR)
+
+/*
+ * In fine update mode the accumulator advances by the addend on each
+ * reference clock edge. Each carry adds the programmed increment in ns.
+ * Aim for a carry every two cycles, leaving room for adjustment.
+ */
+static bool
+eqos_ptp_params(uint32_t rate, uint32_t *inc, uint32_t *addend)
+{
+	uint64_t divisor, value;
+
+	if (rate == 0)
+		return (false);
+	*inc = MIN(2 * EQOS_NSEC / rate, UINT8_MAX);
+	divisor = (uint64_t)*inc * rate;
+	if (divisor <= EQOS_NSEC)
+		return (false);
+	value = ((EQOS_NSEC << 32) + divisor / 2) / divisor;
+	if (value > UINT32_MAX)
+		return (false);
+	*addend = value;
+	return (true);
+}
+
+static int
+eqos_ptp_command(struct eqos_softc *sc, uint32_t cmd)
+{
+	uint32_t tcr;
+	int i;
+
+	bus_barrier(sc->res[EQOS_RES_MEM], GMAC_MAC_TIMESTAMP_CONTROL,
+	    GMAC_MAC_TIMESTAMP_ADDEND - GMAC_MAC_TIMESTAMP_CONTROL + 4,
+	    BUS_SPACE_BARRIER_WRITE);
+	tcr = RD4(sc, GMAC_MAC_TIMESTAMP_CONTROL);
+	WR4(sc, GMAC_MAC_TIMESTAMP_CONTROL, tcr | cmd);
+	for (i = 0; i < EQOS_PTP_CMD_POLLS; i++) {
+		if ((RD4(sc, GMAC_MAC_TIMESTAMP_CONTROL) & cmd) == 0)
+			return (0);
+		DELAY(EQOS_PTP_CMD_POLL_US);
+	}
+	return (ETIMEDOUT);
+}
+
+static int
+eqos_ptp_rate(struct eqos_softc *sc, int ppb)
+{
+	uint64_t value;
+
+	/* Scale the nominal addend, never an already adjusted value. */
+	if (ppb <= -1000000000)
+		return (ERANGE);
+	value = (uint64_t)sc->ptp->addend * (1000000000LL + ppb);
+	value = (value + EQOS_NSEC / 2) / EQOS_NSEC;
+	if (value == 0 || value > UINT32_MAX)
+		return (ERANGE);
+	WR4(sc, GMAC_MAC_TIMESTAMP_ADDEND, (uint32_t)value);
+	return (eqos_ptp_command(sc, GMAC_TCR_TSADDREG));
+}
+
+static int
+eqos_ptp_set(struct eqos_softc *sc, uint64_t ns, bool step, bool subtract)
+{
+	uint32_t seconds, frac;
+
+	if (ns / EQOS_NSEC > UINT32_MAX)
+		return (ERANGE);
+	seconds = ns / EQOS_NSEC;
+	frac = ns % EQOS_NSEC;
+	if (subtract) {
+		/* GMAC4 subtracts a two's complement seconds field. */
+		seconds = -seconds;
+		frac = GMAC_STNSUR_ADDSUB | (EQOS_NSEC - frac);
+	}
+	WR4(sc, GMAC_MAC_SYS_TIME_SECS_UPDATE, seconds);
+	WR4(sc, GMAC_MAC_SYS_TIME_NS_UPDATE, frac);
+	return (eqos_ptp_command(sc, step ? GMAC_TCR_TSUPDT : GMAC_TCR_TSINIT));
+}
+
+static int
+eqos_ptp_snapshot(struct eqos_softc *sc, uint64_t *clock, uint64_t *uptime)
+{
+	struct bintime before, after;
+	uint32_t s, ns;
+	int i;
+
+	/* Retry if the seconds rolled over during the subsecond read. */
+	for (i = 0; i < 3; i++) {
+		s = RD4(sc, GMAC_MAC_SYSTEM_TIME_SECS);
+		binuptime(&before);
+		ns = RD4(sc, GMAC_MAC_SYSTEM_TIME_NS);
+		binuptime(&after);
+		if (s != RD4(sc, GMAC_MAC_SYSTEM_TIME_SECS))
+			continue;
+		if (ns >= EQOS_NSEC)
+			return (EIO);
+		*clock = s * EQOS_NSEC + ns;
+		if (uptime != NULL) {
+			*uptime = bintime2ns(&before);
+			*uptime += (bintime2ns(&after) - *uptime) / 2;
+		}
+		return (0);
+	}
+	return (EAGAIN);
+}
+
+static int
+eqos_ptp_time_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct eqos_softc *sc = arg1;
+	uint64_t ns;
+	int error;
+
+	EQOS_LOCK(sc);
+	error = sc->ptp->running ? eqos_ptp_snapshot(sc, &ns, NULL) : ENETDOWN;
+	EQOS_UNLOCK(sc);
+	if (error != 0)
+		return (error);
+	error = sysctl_handle_64(oidp, &ns, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	EQOS_LOCK(sc);
+	error = sc->ptp->running ? eqos_ptp_set(sc, ns, false, false) :
+	    ENETDOWN;
+	EQOS_UNLOCK(sc);
+	return (error);
+}
+
+static int
+eqos_ptp_adjust_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct eqos_softc *sc = arg1;
+	int64_t delta;
+	int error;
+
+	delta = 0;
+	error = sysctl_handle_64(oidp, &delta, 0, req);
+	if (error != 0 || req->newptr == NULL || delta == 0)
+		return (error);
+	EQOS_LOCK(sc);
+	if (!sc->ptp->running)
+		error = ENETDOWN;
+	else if (delta < 0)
+		error = eqos_ptp_set(sc, -(uint64_t)delta, true, true);
+	else
+		error = eqos_ptp_set(sc, delta, true, false);
+	EQOS_UNLOCK(sc);
+	return (error);
+}
+
+static int
+eqos_ptp_ppb_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct eqos_softc *sc = arg1;
+	int ppb, error;
+
+	EQOS_LOCK(sc);
+	ppb = sc->ptp->ppb;
+	EQOS_UNLOCK(sc);
+	error = sysctl_handle_int(oidp, &ppb, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	EQOS_LOCK(sc);
+	error = sc->ptp->running ? eqos_ptp_rate(sc, ppb) : ENETDOWN;
+	if (error == 0)
+		sc->ptp->ppb = ppb;
+	EQOS_UNLOCK(sc);
+	return (error);
+}
+
+void
+eqos_ptp_start(struct eqos_softc *sc)
+{
+	struct eqos_ptp *ptp = sc->ptp;
+	struct timespec now;
+	int error;
+
+	EQOS_ASSERT_LOCKED(sc);
+	if (ptp == NULL)
+		return;
+	WR4(sc, GMAC_MAC_TIMESTAMP_CONTROL, PTP_BASE);
+	WR4(sc, GMAC_MAC_SUB_SECOND_INCREMENT,
+	    ptp->increment << GMAC_SSIR_SSINC_SHIFT);
+	error = eqos_ptp_rate(sc, ptp->ppb);
+	if (error == 0) {
+		nanotime(&now);
+		error = eqos_ptp_set(sc, (uint32_t)now.tv_sec * EQOS_NSEC +
+		    now.tv_nsec, false, false);
+	}
+	if (error != 0) {
+		WR4(sc, GMAC_MAC_TIMESTAMP_CONTROL, 0);
+		device_printf(sc->dev, "cannot start PTP clock: %d\n", error);
+		return;
+	}
+	ptp->running = true;
+}
+
+void
+eqos_ptp_stop(struct eqos_softc *sc)
+{
+
+	EQOS_ASSERT_LOCKED(sc);
+	if (sc->ptp != NULL && sc->ptp->running) {
+		WR4(sc, GMAC_MAC_TIMESTAMP_CONTROL, 0);
+		sc->ptp->running = false;
+	}
+}
+
+void
+eqos_ptp_attach(struct eqos_softc *sc)
+{
+	struct sysctl_ctx_list *ctx;
+	struct sysctl_oid_list *tree;
+	uint32_t inc, addend;
+
+	if ((sc->hw_feature[0] & GMAC_HW_FEATURE0_TSSEL) == 0 ||
+	    !eqos_ptp_params(sc->ptp_clock, &inc, &addend))
+		return;
+
+	sc->ptp = malloc(sizeof(*sc->ptp), M_DEVBUF, M_WAITOK | M_ZERO);
+	sc->ptp->increment = inc;
+	sc->ptp->addend = addend;
+	ctx = &sc->ptp->ctx;
+	sysctl_ctx_init(ctx);
+	tree = SYSCTL_CHILDREN(device_get_sysctl_tree(sc->dev));
+	SYSCTL_ADD_UINT(ctx, tree, OID_AUTO, "ptp_clock", CTLFLAG_RD,
+	    &sc->ptp_clock, 0, "PTP reference clock frequency in Hz");
+	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "ptp_time",
+	    CTLTYPE_U64 | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    eqos_ptp_time_sysctl, "QU", "PTP clock time in nanoseconds");
+	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "ptp_adjust",
+	    CTLTYPE_S64 | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    eqos_ptp_adjust_sysctl, "Q", "Step PTP clock by nanoseconds");
+	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "ptp_ppb",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    eqos_ptp_ppb_sysctl, "I", "PTP frequency adjustment in ppb");
+}
+
+void
+eqos_ptp_detach(struct eqos_softc *sc)
+{
+
+	if (sc->ptp != NULL) {
+		sysctl_ctx_free(&sc->ptp->ctx);
+		free(sc->ptp, M_DEVBUF);
+		sc->ptp = NULL;
+	}
+}
