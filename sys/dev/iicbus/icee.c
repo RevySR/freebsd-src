@@ -65,6 +65,7 @@
 struct icee_softc {
 	device_t	dev;		/* Myself */
 	struct cdev	*cdev;		/* user interface */
+	bool		readonly;
 	int		addr;		/* Slave address on the bus */
 	int		size;		/* How big am I? */
 	int		type;		/* What address type 8 or 16 bit? */
@@ -153,6 +154,8 @@ icee_init(struct icee_softc *sc)
 	d = (struct eeprom_desc *)
 	    ofw_bus_search_compatible(sc->dev, compat_data)->ocd_data;
 	if (d != NULL) {
+		sc->readonly = OF_hasprop(ofw_bus_get_node(sc->dev),
+		    "read-only");
 		sc->size  = d->size;
 		sc->type  = d->type;
 		sc->wr_sz = d->wr_sz;
@@ -185,7 +188,8 @@ icee_attach(device_t dev)
 		device_printf(dev, "size: %d bytes, addressing: %d-bits\n",
 		    sc->size, sc->type);
 	sc->cdev = make_dev(&icee_cdevsw, device_get_unit(dev), UID_ROOT,
-	    GID_WHEEL, 0600, "icee%d", device_get_unit(dev));
+	    GID_WHEEL, sc->readonly ? 0400 : 0600, "icee%d",
+	    device_get_unit(dev));
 	if (sc->cdev == NULL) {
 		return (ENOMEM);
 	}
@@ -286,6 +290,8 @@ icee_write(struct cdev *dev, struct uio *uio, int ioflag)
 	};
 
 	sc = CDEV2SOFTC(dev);
+	if (sc->readonly)
+		return (EROFS);
 	if (uio->uio_offset >= sc->size)
 		return (EIO);
 	if (sc->type != 8 && sc->type != 16)
