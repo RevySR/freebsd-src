@@ -18,4 +18,6 @@ riscv/spacemit/k3_sdhci.c	optional sdhci_k3 sdhci fdt gpio clk hwreset regulator
 riscv/spacemit/k3_phy.c		optional k3_usb phy syscon fdt | k3_pcie phy syscon fdt
 riscv/spacemit/k3_combophy.c	optional k3_usb phy syscon fdt | k3_pcie phy syscon fdt
 riscv/spacemit/k3_usbphy.c	optional k3_usb phy clk syscon fdt
+dev/usb/controller/dwc3/dwc3_device.c	optional k3_usb xhci phy clk hwreset regulator gpio fdt
+riscv/spacemit/k3_usb.c		optional k3_usb xhci phy clk hwreset regulator gpio fdt
 riscv/spacemit/k3_timer.c	optional k3_timer clk hwreset fdt
