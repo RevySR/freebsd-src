@@ -432,7 +432,8 @@ eqos_setup_txbuf(struct eqos_queue *q, struct mbuf **mp, bool stamp)
 	 * until all descriptors have been updated
 	 */
 	bus_dmamap_sync(q->tx.desc_tag, q->tx.desc_map, BUS_DMASYNC_PREWRITE);
-	q->tx.desc_ring[first].des3 |= htole32(EQOS_TDES3_OWN);
+	atomic_store_rel_32(&q->tx.desc_ring[first].des3,
+	    q->tx.desc_ring[first].des3 | htole32(EQOS_TDES3_OWN));
 
 	return (0);
 }
@@ -445,8 +446,8 @@ eqos_setup_rxdesc(struct eqos_queue *q, int index, bus_addr_t paddr)
 	q->rx.desc_ring[index].des1 = htole32((uint32_t)(paddr >> 32));
 	q->rx.desc_ring[index].des2 = htole32(0);
 	bus_dmamap_sync(q->rx.desc_tag, q->rx.desc_map, BUS_DMASYNC_PREWRITE);
-	q->rx.desc_ring[index].des3 =
-	    htole32(EQOS_RDES3_OWN | EQOS_RDES3_IOC | EQOS_RDES3_BUF1V);
+	atomic_store_rel_32(&q->rx.desc_ring[index].des3,
+	    htole32(EQOS_RDES3_OWN | EQOS_RDES3_IOC | EQOS_RDES3_BUF1V));
 	bus_dmamap_sync(q->rx.desc_tag, q->rx.desc_map,
 	    BUS_DMASYNC_PREREAD | BUS_DMASYNC_PREWRITE);
 }
@@ -1054,7 +1055,7 @@ eqos_rxintr(struct eqos_queue *q)
 		bus_dmamap_sync(q->rx.desc_tag, q->rx.desc_map,
 		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 		head = q->rx.head;
-		rdes3 = le32toh(q->rx.desc_ring[head].des3);
+		rdes3 = eqos_desc_status(&q->rx.desc_ring[head]);
 		if ((rdes3 & EQOS_RDES3_OWN) != 0)
 			break;
 
@@ -1120,7 +1121,7 @@ eqos_txintr(struct eqos_queue *q)
 	bus_dmamap_sync(q->tx.desc_tag, q->tx.desc_map,
 	    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 	while (q->tx.tail != q->tx.head) {
-		tdes3 = le32toh(q->tx.desc_ring[q->tx.tail].des3);
+		tdes3 = eqos_desc_status(&q->tx.desc_ring[q->tx.tail]);
 		if ((tdes3 & EQOS_TDES3_OWN))
 			break;
 

@@ -36,6 +36,8 @@
 #ifndef _EQOS_VAR_H
 #define	_EQOS_VAR_H
 
+#include <sys/endian.h>
+#include <machine/atomic.h>
 #include <dev/eqos/if_eqos_reg.h>
 
 #define	EQOS_DMA_DESC_COUNT	256
@@ -50,8 +52,17 @@ struct eqos_dma_desc {
 	uint32_t	des0;
 	uint32_t	des1;
 	uint32_t	des2;
-	uint32_t	des3;
-} __packed;
+	volatile uint32_t des3;
+};
+CTASSERT(sizeof(struct eqos_dma_desc) == 16);
+
+/* Ownership and completion status must come from the same DMA update. */
+static inline uint32_t
+eqos_desc_status(const struct eqos_dma_desc *desc)
+{
+
+	return (le32toh(atomic_load_acq_32(&desc->des3)));
+}
 
 struct eqos_bufmap {
 	bus_addr_t		addr;

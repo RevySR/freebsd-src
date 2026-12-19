@@ -316,7 +316,7 @@ eqos_rx_timestamp(struct eqos_queue *q, int head, uint32_t rdes3,
 	/* The timestamp is in the following context descriptor. */
 	ctx = &rx->desc_ring[(head + 1) % EQOS_DMA_DESC_COUNT];
 	for (i = 0; i < EQOS_PTP_RX_POLLS; i++) {
-		status = le32toh(ctx->des3);
+		status = eqos_desc_status(ctx);
 		if ((status & EQOS_RDES3_OWN) == 0)
 			break;
 		bus_dmamap_sync(rx->desc_tag, rx->desc_map,
@@ -327,7 +327,6 @@ eqos_rx_timestamp(struct eqos_queue *q, int head, uint32_t rdes3,
 	if ((status & (EQOS_RDES3_CONTEXT | EQOS_RDES3_OWN)) !=
 	    EQOS_RDES3_CONTEXT)
 		return (false);
-	rmb();
 	if (!eqos_ptp_uptime(q->sc, le32toh(ctx->des1), le32toh(ctx->des0),
 	    &m->m_pkthdr.rcv_tstmp))
 		return (false);
@@ -340,7 +339,7 @@ eqos_ptp_rx(struct eqos_queue *q, int head, struct mbuf *m)
 {
 	uint32_t rdes3;
 
-	rdes3 = le32toh(q->rx.desc_ring[head].des3);
+	rdes3 = eqos_desc_status(&q->rx.desc_ring[head]);
 	if (eqos_rx_timestamp(q, head, rdes3, m))
 		q->sc->ptp->rx_timestamps++;
 	else
@@ -385,7 +384,6 @@ eqos_ptp_tx(struct eqos_queue *q, uint32_t status, struct mbuf *m)
 	/* A forwarded packet may still carry an ingress timestamp. */
 	m->m_flags &= ~(M_TSTMP | M_TSTMP_HPREC);
 	desc = &q->tx.desc_ring[q->tx.tail];
-	rmb();
 	if ((status & (EQOS_TDES3_CONTEXT | EQOS_TDES3_ES | EQOS_TDES3_LD |
 	    EQOS_TDES3_TIMESTAMP_STATUS)) ==
 	    (EQOS_TDES3_LD | EQOS_TDES3_TIMESTAMP_STATUS) &&
