@@ -3378,6 +3378,8 @@ static bool rtw89_pci_is_dac_compatible_bridge(struct rtw89_dev *rtwdev)
 		return false;
 
 	switch (bridge->vendor) {
+	case PCI_VENDOR_ID_SPACEMIT:
+		return bridge->device == PCI_DEVICE_ID_SPACEMIT_K3;
 	case PCI_VENDOR_ID_INTEL:
 		return true;
 	case PCI_VENDOR_ID_ASMEDIA:
