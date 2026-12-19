@@ -42,6 +42,9 @@
 #define	DCTL_RESET		(1U << 30)
 #define	DSTS_HALTED		(1U << 22)
 #define	DSTS_NOT_READY		(1U << 29)
+#define	DSTS_SOF_PERIOD		(1U << 14)
+#define	DSTS_SOF_MASK		(DSTS_SOF_PERIOD - 1)
+#define	DSTS_SOF(v)		(((v) >> 3) & DSTS_SOF_MASK)
 #define	DSTS_SPEED		7
 #define	 SPEED_HIGH		0
 #define	 SPEED_FULL		1
@@ -52,7 +55,7 @@
 #define	 CMD_FORCE		(1U << 11)
 #define	 CMD_STATUS(v)		(((v) >> 12) & 15)
 #define	 CMD_RESOURCE(v)	(((v) >> 16) & 0x7f)
-#define	 CMD_INDEX(i)		((i) << 16)
+#define	 CMD_INDEX(i)		((uint32_t)(i) << 16)
 #define	 CMD_CONFIGURE		1
 #define	 CMD_RESOURCE_ALLOC	2
 #define	 CMD_STALL		4
@@ -66,6 +69,7 @@
 #define	CFG_FIFO(i)		((i) << 17)
 #define	CFG_MODIFY		(2U << 30)
 #define	CFG_COMPLETE		(1U << 8)
+#define	CFG_PROGRESS		(1U << 9)
 #define	CFG_NOT_READY		(1U << 10)
 #define	CFG_INTERVAL(i)		((i) << 16)
 #define	CFG_EP(n)		((n) << 25)
@@ -77,11 +81,13 @@
 #define	 DEVT_CONNECTED		2
 #define	 DEVT_WAKEUP		4
 #define	 DEVT_SUSPEND		6
+#define	 DEVT_SOF		7
 #define	 DEVT_ERRATIC		9
 #define	 DEVT_OVERFLOW		11
 #define	EV_EP_NUM(v)		(((v) >> 1) & 31)
 #define	EV_EP_TYPE(v)		(((v) >> 6) & 15)
 #define	 EP_COMPLETE		1
+#define	 EP_PROGRESS		2
 #define	 EP_NOT_READY		3
 #define	EV_EP_STATUS(v)		(((v) >> 12) & 15)
 #define	 EP_BUS_ERROR		1
@@ -90,16 +96,25 @@
 #define	TRB_OWN			(1U << 0)
 #define	TRB_LAST		(1U << 1)
 #define	TRB_CHAIN		(1U << 2)
+#define	TRB_CONTINUE		(1U << 3)
 #define	TRB_TYPE(t)		((t) << 4)
 #define	 TRB_NORMAL		1
 #define	 TRB_SETUP		2
 #define	 TRB_STATUS2		3
 #define	 TRB_STATUS3		4
 #define	 TRB_DATA		5
+#define	 TRB_ISOC_FIRST		6
+#define	 TRB_LINK		8
+#define	TRB_ISP			(1U << 10)
 #define	TRB_IOC			(1U << 11)
 #define	TRB_REMAIN(v)		((v) & 0xffffff)
+#define	TRB_MISSED_ISOC		1
 #define	TRB_STATUS(v)		((v) >> 28)
 
+#define	DWC3_ISOC_SLOTS		16
+#define	DWC3_ISOC_SIZE		1024
+#define	DWC3_ISOC_HS_LEAD	4	/* Microframes for TRB fetch. */
+#define	DWC3_ISOC_START_TRIES	4
 #define	DWC3_EVENTS		4096
 #define	DWC3_STATE_TIMEOUT	(50 * SBT_1MS)
 #define	DWC3_HALT_TIMEOUT	(100 * SBT_1MS)
@@ -125,7 +140,22 @@ CTASSERT(sizeof(struct dwc3_trb) == 16);
  * Keep the TRBs and payload owned by the controller. An OUT request must
  * have space for a whole last packet even when the caller supplied less.
  */
+struct dwc3_iso {
+	struct usb_page_cache	pc;
+	struct usb_page		page;
+	uint32_t		offset;
+	uint16_t		frame;
+	uint16_t		interval;
+	uint8_t			head;
+	uint8_t			pending;
+	uint8_t			iface;
+	uint8_t			alt;
+	bool			prime;
+	bool			ready;
+};
+
 struct dwc3_dev_ep {
+	struct dwc3_iso		iso;
 	struct usb_page_cache	pc;
 	struct usb_page		page;
 	struct usb_xfer		*xfer;
@@ -134,6 +164,7 @@ struct dwc3_dev_ep {
 	uint16_t		length;
 	uint16_t		mps;
 	uint8_t			resource;
+	bool			isoc;
 	bool			active;
 	bool			allocated;
 	bool			enabled;
@@ -166,6 +197,7 @@ struct dwc3_device {
 	struct usb_xfer		*ctrl;
 	enum dwc3_ctrl_phase	phase;
 	enum usb_dev_speed	max_speed;
+	uint32_t		iso_waiting;	/* OUT endpoints awaiting first data */
 	uint16_t		event_pos;
 	uint16_t		changes;
 	uint8_t			neps;
@@ -185,6 +217,7 @@ struct dwc3_device {
 static const struct usb_bus_methods dwc3_dev_methods;
 static void dwc3_dev_poll(struct usb_bus *);
 static int dwc3_stop(struct dwc3_device *);
+static int dwc3_iso_fill(struct dwc3_device *, u_int);
 
 static void
 dwc3_mem(struct usb_bus *bus, usb_bus_mem_sub_cb_t *cb)
@@ -266,8 +299,10 @@ dwc3_ep_config(struct dwc3_device *sc, u_int n, u_int type, u_int mps,
 	if (ep->enabled)
 		p0 |= CFG_MODIFY;
 	p1 = CFG_EP(n) | CFG_COMPLETE;
-	if (n < 2)
+	if (n < 2 || type == UE_ISOCHRONOUS)
 		p1 |= CFG_NOT_READY;
+	if (type == UE_ISOCHRONOUS)
+		p1 |= CFG_PROGRESS;
 	if (interval != 0)
 		p1 |= CFG_INTERVAL(MIN(interval - 1, 13));
 	error = dwc3_ep_cmd(sc, n, CMD_CONFIGURE, p0, p1);
@@ -282,9 +317,36 @@ dwc3_ep_config(struct dwc3_device *sc, u_int n, u_int type, u_int mps,
 	enabled = DWC3_READ(sc, DWC3_DALEPENA);
 	DWC3_WRITE(sc, DWC3_DALEPENA, enabled | (1U << n));
 	ep->mps = mps;
+	ep->isoc = type == UE_ISOCHRONOUS;
+	if (ep->isoc) {
+		ep->iso.interval = 1U << MIN(MAX(interval, 1) - 1, 13);
+		ep->iso.ready = false;
+		ep->iso.pending = 0;
+	}
 	ep->enabled = true;
 	ep->halted = false;
 	return (0);
+}
+
+static void
+dwc3_iso_watch(struct dwc3_device *sc, u_int n, bool enable)
+{
+	uint32_t old, v;
+
+	old = sc->iso_waiting;
+	if (enable)
+		sc->iso_waiting |= 1U << n;
+	else
+		sc->iso_waiting &= ~(1U << n);
+	/* Only the first waiter and the last departure change SOF delivery. */
+	if (old == sc->iso_waiting || (old != 0 && sc->iso_waiting != 0))
+		return;
+	v = DWC3_READ(sc, DWC3_DEVTEN);
+	if (enable)
+		v |= 1U << DEVT_SOF;
+	else
+		v &= ~(1U << DEVT_SOF);
+	DWC3_WRITE(sc, DWC3_DEVTEN, v);
 }
 
 static int
@@ -293,12 +355,19 @@ dwc3_ep_end(struct dwc3_device *sc, u_int n)
 	struct dwc3_dev_ep *ep = &sc->ep[n];
 	int error;
 
-	if (!ep->active)
+	dwc3_iso_watch(sc, n, false);
+	ep->iso.prime = false;
+	if (!ep->active) {
+		ep->iso.ready = false;
 		return (0);
+	}
 	error = dwc3_ep_cmd(sc, n, CMD_END | CMD_FORCE |
 	    CMD_INDEX(ep->resource), 0, 0);
-	if (error == 0)
+	if (error == 0) {
 		ep->active = false;
+		ep->iso.ready = false;
+		ep->iso.pending = 0;
+	}
 	return (error);
 }
 
@@ -476,6 +545,88 @@ dwc3_control(struct dwc3_device *sc, struct usb_xfer *xfer)
 	return (dwc3_submit(sc, n, TRB_DATA, len, &xfer->frbuffers[1], zlp));
 }
 
+/*
+ * XferNotReady arrives too late to receive the OUT packet that caused it.
+ * DSTS supplies only 14 of the 16 bits required by StartTransfer. Probe
+ * with an unowned TRB so the controller cannot transfer any data.
+ *
+ * The command accepts the next half of the 16-bit frame space. Testing
+ * the same future microframe in quarters 0 and 1 distinguishes all four
+ * current quarters (pass/pass, fail/pass, fail/fail, pass/fail).
+ */
+static int
+dwc3_iso_out_prepare(struct dwc3_device *sc, u_int n)
+{
+	struct dwc3_dev_ep *ep = &sc->ep[n];
+	struct usb_page_search ring;
+	uint32_t frame, now, quarter;
+	bool accepted[2];
+	u_int i;
+	int error;
+
+	usbd_get_page(&ep->pc, 0, &ring);
+	memset(ring.buffer, 0, sizeof(struct dwc3_trb));
+	usb_pc_cpu_flush(&ep->pc);
+	now = DSTS_SOF(DWC3_READ(sc, DWC3_DSTS));
+	for (i = 0; i < nitems(accepted); i++) {
+		frame = now + USB_HS_MICRO_FRAMES_MAX + i * DSTS_SOF_PERIOD;
+		error = dwc3_ep_cmd(sc, n, CMD_START | CMD_INDEX(frame),
+		    ring.physaddr >> 32, ring.physaddr);
+		accepted[i] = error == 0;
+		if (error == EAGAIN)
+			continue;
+		if (error != 0)
+			return (error);
+		error = dwc3_ep_end(sc, n);
+		if (error != 0)
+			return (error);
+	}
+	frame = DSTS_SOF(DWC3_READ(sc, DWC3_DSTS));
+	if (((frame - now) & DSTS_SOF_MASK) >= USB_HS_MICRO_FRAMES_MAX)
+		return (0);	/* Late probe, wait for XferNotReady. */
+	if (accepted[0])
+		quarter = accepted[1] ? 0 : 3;
+	else
+		quarter = accepted[1] ? 1 : 2;
+	ep->iso.frame = now + quarter * DSTS_SOF_PERIOD;
+	ep->iso.ready = true;
+	dwc3_iso_watch(sc, n, true);
+	return (0);
+}
+
+/*
+ * SET_INTERFACE can stop a stream without disabling its endpoints in
+ * the device stack. End the old schedule and return any partial transfer.
+ */
+static void
+dwc3_iso_reset_iface(struct dwc3_device *sc, u_int iface)
+{
+	struct dwc3_dev_ep *ep;
+	u_int n;
+
+	for (n = 2; n < sc->neps; n++) {
+		ep = &sc->ep[n];
+		if (!ep->isoc || !ep->enabled || ep->iso.iface != iface)
+			continue;
+		if (dwc3_ep_end(sc, n) != 0) {
+			dwc3_done(&ep->xfer, USB_ERR_IOERROR);
+			continue;
+		}
+		ep->offset = ep->iso.offset = 0;
+		if (ep->xfer != NULL && ep->xfer->aframes != 0)
+			dwc3_done(&ep->xfer, USB_ERR_NORMAL_COMPLETION);
+		/* Re-arming requires a microframe between service intervals. */
+		if ((n & 1) != 0 || !sc->high_speed || ep->iso.interval == 1 ||
+		    ep->iso.alt != UGETW(sc->request.wValue))
+			continue;
+		ep->iso.prime = true;
+		if (ep->xfer != NULL && dwc3_iso_fill(sc, n) != 0) {
+			dwc3_ep_end(sc, n);
+			dwc3_done(&ep->xfer, USB_ERR_IOERROR);
+		}
+	}
+}
+
 static void
 dwc3_ctrl_complete(struct dwc3_device *sc, u_int n, u_int actual)
 {
@@ -516,6 +667,9 @@ dwc3_ctrl_complete(struct dwc3_device *sc, u_int n, u_int actual)
 	case CTRL_STATUS:
 		if (n != dwc3_status_ep(sc))
 			break;
+		if (sc->request.bmRequestType == UT_WRITE_INTERFACE &&
+		    sc->request.bRequest == UR_SET_INTERFACE)
+			dwc3_iso_reset_iface(sc, UGETW(sc->request.wIndex));
 		if (dwc3_setup(sc) == 0) {
 			dwc3_done(&sc->ctrl, USB_ERR_NORMAL_COMPLETION);
 			return;
@@ -575,6 +729,220 @@ dwc3_data_complete(struct dwc3_device *sc, u_int n, u_int actual)
 		dwc3_done(&ep->xfer, USB_ERR_IOERROR);
 }
 
+/*
+ * Extend the DSTS frame number relative to the last known full frame.
+ * Resample the clock on a bus expiry.
+ */
+static int
+dwc3_iso_start(struct dwc3_device *sc, u_int n, uint64_t address)
+{
+	struct dwc3_iso *iso = &sc->ep[n].iso;
+	uint32_t now, frame, lead;
+	int error, i;
+
+	lead = sc->high_speed ? DWC3_ISOC_HS_LEAD : 1;
+	if ((sc->iso_waiting & (1U << n)) != 0)
+		lead = 1;
+	for (i = 0; i < DWC3_ISOC_START_TRIES; i++) {
+		now = DSTS_SOF(DWC3_READ(sc, DWC3_DSTS));
+		frame = iso->frame + ((now - iso->frame) & DSTS_SOF_MASK);
+		frame = roundup2(frame + lead, iso->interval);
+		error = dwc3_ep_cmd(sc, n, CMD_START | CMD_INDEX(frame),
+		    address >> 32, address);
+		if (error == 0)
+			iso->frame = frame;
+		if (error != EAGAIN)
+			return (error);
+		lead += iso->interval;
+	}
+	return (ETIMEDOUT);
+}
+
+/*
+ * One TRB describes one service interval. The link TRB wraps the ring
+ * without stopping the stream between consecutive USB transfers.
+ */
+static int
+dwc3_iso_fill(struct dwc3_device *sc, u_int n)
+{
+	struct dwc3_dev_ep *ep = &sc->ep[n];
+	struct dwc3_iso *iso = &ep->iso;
+	struct usb_xfer *xfer = ep->xfer;
+	struct usb_page_search ring, data;
+	struct dwc3_trb *trb;
+	uint64_t addr;
+	uint32_t flags;
+	u_int first, i, index, len;
+	int error;
+
+	if (iso->prime) {
+		iso->prime = false;
+		error = dwc3_iso_out_prepare(sc, n);
+		if (error != 0)
+			return (error);
+	}
+	if (!ep->active && !iso->ready)
+		return (0);
+	usbd_get_page(&ep->pc, 0, &ring);
+	usbd_get_page(&iso->pc, 0, &data);
+	trb = ring.buffer;
+	if (!ep->active) {
+		iso->head = iso->pending = 0;
+		memset(trb, 0, DWC3_ISOC_SLOTS * sizeof(*trb));
+		addr = ring.physaddr;
+		trb[DWC3_ISOC_SLOTS].addr_lo = htole32(addr);
+		trb[DWC3_ISOC_SLOTS].addr_hi = htole32(addr >> 32);
+		trb[DWC3_ISOC_SLOTS].size = 0;
+		trb[DWC3_ISOC_SLOTS].ctrl =
+		    htole32(TRB_TYPE(TRB_LINK) | TRB_OWN);
+	}
+	first = xfer->aframes + iso->pending;
+	if (first == xfer->nframes)
+		return (0);
+	flags = TRB_TYPE(TRB_ISOC_FIRST) | TRB_ISP | TRB_IOC;
+	if ((n & 1) == 0)
+		flags |= TRB_CONTINUE;
+	for (i = first; i < xfer->nframes &&
+	    iso->pending < DWC3_ISOC_SLOTS; i++) {
+		index = (iso->head + iso->pending) % DWC3_ISOC_SLOTS;
+		len = xfer->frlengths[i];
+		if (len > ep->mps)
+			return (EINVAL);
+		if ((n & 1) != 0 && len != 0)
+			usbd_copy_out(xfer->frbuffers, iso->offset,
+			    USB_ADD_BYTES(data.buffer, index * DWC3_ISOC_SIZE),
+			    len);
+		iso->offset += len;
+		addr = data.physaddr + index * DWC3_ISOC_SIZE;
+		trb[index].addr_lo = htole32(addr);
+		trb[index].addr_hi = htole32(addr >> 32);
+		trb[index].size = htole32((n & 1) != 0 ? len : ep->mps);
+		atomic_store_rel_32(&trb[index].ctrl, htole32(flags | TRB_OWN));
+		iso->pending++;
+	}
+	if ((n & 1) != 0)
+		usb_pc_cpu_flush(&iso->pc);
+	else
+		usb_pc_cpu_invalidate(&iso->pc);
+	usb_pc_cpu_flush(&ep->pc);
+	if (!ep->active)
+		return (dwc3_iso_start(sc, n, ring.physaddr));
+	return (dwc3_ep_cmd(sc, n, CMD_UPDATE | CMD_INDEX(ep->resource), 0, 0));
+}
+
+/*
+ * The host chooses when to send its first OUT packet. If the scheduled
+ * microframe passed with the first TRB still owned by the controller,
+ * move the same request to the next interval without consuming a frame.
+ */
+static void
+dwc3_iso_sof(struct dwc3_device *sc)
+{
+	struct dwc3_dev_ep *ep;
+	struct dwc3_trb *trb;
+	uint32_t elapsed, mask, now;
+	u_int n;
+
+	now = DSTS_SOF(DWC3_READ(sc, DWC3_DSTS));
+	for (mask = sc->iso_waiting; mask != 0; mask &= mask - 1) {
+		n = ffs(mask) - 1;
+		if ((sc->iso_waiting & (1U << n)) == 0)
+			continue;
+		ep = &sc->ep[n];
+		elapsed = (now - ep->iso.frame) & DSTS_SOF_MASK;
+		if (elapsed == 0 || elapsed >= DSTS_SOF_PERIOD / 2)
+			continue;
+		usb_pc_cpu_invalidate(&ep->pc);
+		trb = ep->pc.buffer;
+		if ((le32toh(atomic_load_acq_32(&trb->ctrl)) & TRB_OWN) == 0)
+			continue;
+		if (dwc3_ep_end(sc, n) != 0) {
+			dwc3_done(&ep->xfer, USB_ERR_IOERROR);
+			continue;
+		}
+		ep->iso.offset = 0;
+		ep->iso.ready = true;
+		dwc3_iso_watch(sc, n, true);
+		if (dwc3_iso_fill(sc, n) != 0) {
+			dwc3_ep_end(sc, n);
+			dwc3_done(&ep->xfer, USB_ERR_IOERROR);
+		}
+	}
+}
+
+static void
+dwc3_iso_event(struct dwc3_device *sc, u_int n, uint32_t event)
+{
+	struct dwc3_dev_ep *ep = &sc->ep[n];
+	struct dwc3_iso *iso = &ep->iso;
+	struct usb_xfer *xfer = ep->xfer;
+	struct dwc3_trb *trb;
+	u_int actual, frame, len, pending;
+	uint32_t size;
+
+	if (EV_EP_TYPE(event) == EP_NOT_READY) {
+		if (ep->active)
+			return;
+		iso->prime = false;
+		iso->frame = event >> 16;
+		iso->ready = true;
+		if (xfer == NULL || dwc3_iso_fill(sc, n) == 0)
+			return;
+		goto fail;
+	}
+	if (EV_EP_TYPE(event) != EP_PROGRESS || xfer == NULL ||
+	    !ep->active || iso->pending == 0)
+		return;
+	if ((EV_EP_STATUS(event) & EP_BUS_ERROR) != 0)
+		goto fail;
+	usb_pc_cpu_invalidate(&ep->pc);
+	if ((n & 1) == 0)
+		usb_pc_cpu_invalidate(&iso->pc);
+	trb = ep->pc.buffer;
+	pending = iso->pending;
+	while (iso->pending != 0) {
+		if ((le32toh(atomic_load_acq_32(&trb[iso->head].ctrl)) &
+		    TRB_OWN) != 0)
+			break;
+		frame = xfer->aframes;
+		len = xfer->frlengths[frame];
+		size = le32toh(trb[iso->head].size);
+		actual = (n & 1) != 0 ? len : ep->mps;
+		actual -= TRB_REMAIN(size);
+		/* Stop consuming scheduled frames when the host stops polling. */
+		if (TRB_STATUS(size) == TRB_MISSED_ISOC) {
+			if (dwc3_ep_end(sc, n) != 0)
+				goto fail;
+			xfer->frlengths[frame] = 0;
+			xfer->aframes++;
+			dwc3_done(&ep->xfer, USB_ERR_NORMAL_COMPLETION);
+			return;
+		}
+		if (TRB_STATUS(size) != 0 || actual > len)
+			goto fail;
+		if ((n & 1) == 0 && actual != 0)
+			usbd_copy_in(xfer->frbuffers, ep->offset,
+			    USB_ADD_BYTES(iso->pc.buffer,
+			    iso->head * DWC3_ISOC_SIZE), actual);
+		ep->offset += len;
+		xfer->frlengths[frame] = actual;
+		xfer->aframes++;
+		iso->pending--;
+		iso->head = (iso->head + 1) % DWC3_ISOC_SLOTS;
+	}
+	if (iso->pending != pending && (sc->iso_waiting & (1U << n)) != 0)
+		dwc3_iso_watch(sc, n, false);
+	if (xfer->aframes == xfer->nframes) {
+		dwc3_done(&ep->xfer, USB_ERR_NORMAL_COMPLETION);
+		return;
+	}
+	if (iso->pending == pending || dwc3_iso_fill(sc, n) == 0)
+		return;
+fail:
+	dwc3_ep_end(sc, n);
+	dwc3_done(&ep->xfer, USB_ERR_IOERROR);
+}
+
 static void
 dwc3_ep_event(struct dwc3_device *sc, uint32_t event)
 {
@@ -587,6 +955,10 @@ dwc3_ep_event(struct dwc3_device *sc, uint32_t event)
 	if (n >= sc->neps)
 		return;
 	ep = &sc->ep[n];
+	if (ep->isoc && ep->enabled) {
+		dwc3_iso_event(sc, n, event);
+		return;
+	}
 	status = EV_EP_STATUS(event);
 	if (EV_EP_TYPE(event) == EP_NOT_READY && n < 2 &&
 	    (status & 3) == EP_CONTROL_STATUS && n == dwc3_status_ep(sc) &&
@@ -634,7 +1006,8 @@ dwc3_cancel(struct usb_xfer *xfer, usb_error_t error)
 		sc->ctrl = NULL;
 		if (sc->running && sc->phase != CTRL_SETUP)
 			dwc3_ctrl_stall(sc);
-	} else if (n >= 2 && sc->ep[n].xfer == xfer) {
+	} else if (n >= 2 && (sc->ep[n].xfer == xfer ||
+	    (sc->ep[n].isoc && sc->ep[n].xfer == NULL))) {
 		dwc3_ep_end(sc, n);
 		sc->ep[n].xfer = NULL;
 	}
@@ -690,20 +1063,40 @@ dwc3_start(struct usb_xfer *xfer)
 		return;
 	}
 	ep = &sc->ep[n];
-	if (!ep->enabled || ep->halted || ep->active) {
+	if (!ep->enabled || ep->halted || (!ep->isoc && ep->active)) {
 		usbd_transfer_done(xfer, USB_ERR_IOERROR);
 		return;
 	}
 	ep->offset = 0;
 	ep->xfer = xfer;
-	if (dwc3_data_start(sc, n) != 0)
+	if (ep->isoc) {
+		ep->iso.offset = 0;
+		if (dwc3_iso_fill(sc, n) != 0) {
+			dwc3_ep_end(sc, n);
+			dwc3_done(&ep->xfer, USB_ERR_IOERROR);
+		}
+	} else if (dwc3_data_start(sc, n) != 0)
 		dwc3_done(&ep->xfer, USB_ERR_IOERROR);
+}
+
+static void
+dwc3_enter(struct usb_xfer *xfer)
+{
+	struct dwc3_device *sc = DWC3_BUS2SC(xfer->xroot->bus);
+	uint32_t frame;
+
+	if (xfer->flags_int.isochronous_xfr) {
+		frame = DSTS_SOF(DWC3_READ(sc, DWC3_DSTS));
+		usbd_xfer_get_isochronous_start_frame(xfer, frame, 0,
+		    sc->high_speed ? USB_HS_MICRO_FRAMES_MAX : 1,
+		    DSTS_SOF_MASK, NULL);
+	}
 }
 
 static const struct usb_pipe_methods dwc3_pipe_methods = {
 	.open = dwc3_noop,
 	.close = dwc3_close,
-	.enter = dwc3_noop,
+	.enter = dwc3_enter,
 	.start = dwc3_start,
 };
 
@@ -737,8 +1130,18 @@ dwc3_ep_init(struct usb_device *udev, struct usb_endpoint_descriptor *ed,
 
 	if (udev->flags.usb_mode != USB_MODE_DEVICE || n >= sc->neps)
 		return;
-	if ((n < 2 && type == UE_CONTROL) ||
-	    (n >= 2 && (type == UE_INTERRUPT || type == UE_BULK)))
+	if (n >= 2 && type == UE_ISOCHRONOUS) {
+		struct dwc3_iso *iso = &sc->ep[n].iso;
+
+		/* Retain the ring across alternate settings and cancellation. */
+		if (iso->pc.buffer == NULL) {
+			iso->pc.tag_parent = sc->bus.dma_parent_tag;
+			if (usb_pc_alloc_mem(&iso->pc, &iso->page,
+			    DWC3_ISOC_SLOTS * DWC3_ISOC_SIZE, 64))
+				return;
+		}
+	}
+	if ((n < 2) == (type == UE_CONTROL))
 		ep->methods = &dwc3_pipe_methods;
 }
 
@@ -784,6 +1187,8 @@ dwc3_clear_stall(struct usb_device *udev, struct usb_endpoint *ep)
 	if (n < 2 || !sc->running || !sc->connected)
 		return;
 	if (sc->ep[n].enabled) {
+		if (sc->ep[n].isoc)
+			return;
 		if (dwc3_ep_cmd(sc, n, CMD_CLEAR_STALL, 0, 0) == 0)
 			sc->ep[n].halted = false;
 		return;
@@ -797,6 +1202,15 @@ dwc3_clear_stall(struct usb_device *udev, struct usb_endpoint *ep)
 		sc->start_config = false;
 	}
 	type = UE_GET_XFERTYPE(ed->bmAttributes);
+	if (type == UE_ISOCHRONOUS) {
+		const struct usb_interface *iface;
+
+		iface = usbd_get_iface(udev, ep->iface_index);
+		if (iface == NULL || iface->idesc == NULL)
+			return;
+		sc->ep[n].iso.iface = iface->idesc->bInterfaceNumber;
+		sc->ep[n].iso.alt = iface->idesc->bAlternateSetting;
+	}
 	mps = UGETW(ed->wMaxPacketSize);
 	if (mps != 0 && mps <= 1024)
 		dwc3_ep_config(sc, n, type, mps, ed->bInterval);
@@ -840,6 +1254,9 @@ dwc3_dev_event(struct dwc3_device *sc, u_int type)
 	uint32_t speed;
 
 	switch (type) {
+	case DEVT_SOF:
+		dwc3_iso_sof(sc);
+		break;
 	case DEVT_DISCONNECT:
 	case DEVT_RESET:
 		dwc3_disconnect(sc);
@@ -1281,6 +1698,7 @@ dwc3_device_attach(device_t dev, struct resource *regs,
 		pf->support_out = i < out_eps;
 		pf->support_control = i == 0;
 		pf->support_interrupt = pf->support_bulk = i != 0;
+		pf->support_isochronous = i != 0;
 		pf->max_in_frame_size = pf->max_out_frame_size =
 		    i == 0 ? DWC3_EP0_MPS : 1024;
 	}
@@ -1334,6 +1752,7 @@ int
 dwc3_device_detach(struct dwc3_device *sc)
 {
 	device_t dev = sc->bus.parent;
+	u_int i;
 	int error;
 
 	USB_BUS_LOCK(&sc->bus);
@@ -1351,6 +1770,9 @@ dwc3_device_detach(struct dwc3_device *sc)
 	if (error != 0)
 		return (error);
 	bus_release_resource(dev, sc->irq);
+	for (i = 2; i < sc->neps; i++)
+		if (sc->ep[i].iso.pc.buffer != NULL)
+			usb_pc_free_mem(&sc->ep[i].iso.pc);
 	usb_bus_mem_free_all(&sc->bus, dwc3_mem);
 	free(sc, M_USB);
 	return (0);
