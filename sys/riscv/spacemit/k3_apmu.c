@@ -20,12 +20,14 @@
 
 #include <machine/bus.h>
 #include <dev/clk/clk.h>
+#include <dev/hwreset/hwreset.h>
 #include <dev/ofw/ofw_bus.h>
 #include <dev/ofw/ofw_bus_subr.h>
 #include <dev/syscon/syscon.h>
 #include <dev/syscon/syscon_generic.h>
 #include <dt-bindings/clock/spacemit,k3-clocks.h>
 
+#include "hwreset_if.h"
 #include "syscon_if.h"
 #include "k3_ccu.h"
 #include "k3_pcie.h"
@@ -933,6 +935,8 @@ k3_attach(device_t dev, enum k3_unit u)
 		break;
 	}
 	error = clkdom_finit(sc->domain);
+	if (error == 0 && u != K3_PLL)
+		hwreset_register_ofw_provider(dev);
 out:
 	for (i = 0; i < nitems(clk); i++)
 		if (clk[i] != NULL)
@@ -969,6 +973,8 @@ static device_method_t n##_methods[] = {					\
 	DEVMETHOD(device_detach, k3_detach),				\
 	DEVMETHOD(syscon_device_lock, k3_syscon_lock),		\
 	DEVMETHOD(syscon_device_unlock, k3_syscon_unlock),	\
+	DEVMETHOD(hwreset_assert, k3_reset_assert),			\
+	DEVMETHOD(hwreset_is_asserted, k3_reset_status),			\
 	DEVMETHOD_END							\
 };									\
 DEFINE_CLASS_1(n, n##_driver, n##_methods, sizeof(struct k3_ccu),	\

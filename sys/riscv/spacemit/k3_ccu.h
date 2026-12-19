@@ -36,6 +36,8 @@ struct syscon;
 
 void k3_pll_register(struct clkdom *, struct syscon *, int, const char *,
     const char *, u_int);
+int k3_reset_assert(device_t, intptr_t, bool);
+int k3_reset_status(device_t, intptr_t, bool *);
 enum k3_unit k3_ccu_unit(device_t);
 
 #endif
