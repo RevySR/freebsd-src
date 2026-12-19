@@ -891,10 +891,12 @@ sdhci_init_slot(device_t dev, struct sdhci_slot *slot, int num)
 		caps2 = slot->caps2;
 	} else {
 		caps = RD4(slot, SDHCI_CAPABILITIES);
+		slot->caps = caps;
 		if (slot->version >= SDHCI_SPEC_300)
 			caps2 = RD4(slot, SDHCI_CAPABILITIES2);
 		else
 			caps2 = 0;
+		slot->caps2 = caps2;
 	}
 	if (slot->version >= SDHCI_SPEC_300) {
 		if ((caps & SDHCI_SLOTTYPE_MASK) != SDHCI_SLOTTYPE_REMOVABLE &&
