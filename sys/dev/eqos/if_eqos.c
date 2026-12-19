@@ -93,6 +93,7 @@
 /* Leave room for ETHER_ALIGN and round down to a whole 128-bit beat. */
 #define	RX_BUF_SIZE		rounddown2(MCLBYTES - ETHER_ALIGN, 16)
 #define	EQOS_RXCSUM		(IFCAP_RXCSUM | IFCAP_RXCSUM_IPV6)
+#define	EQOS_RX_BUDGET		64
 #define	RX_DESC_COUNT		EQOS_DMA_DESC_COUNT
 #define	RX_DESC_SIZE		(RX_DESC_COUNT * DESC_ALIGN)
 #define	RX_NEXT(n)		(((n) + 1) % RX_DESC_COUNT)
@@ -1108,7 +1109,7 @@ eqos_rx_sysctls(struct eqos_softc *sc)
 	    "Buffer size for the last invalid frame in bytes");
 }
 
-static void
+static bool
 eqos_rxintr(struct eqos_queue *q)
 {
 	struct eqos_softc *sc = q->sc;
@@ -1117,15 +1118,18 @@ eqos_rxintr(struct eqos_queue *q)
 	struct mbuf *m, *replacement;
 	uint32_t rdes3;
 	int head, length;
+	u_int n;
 
 	EQOS_ASSERT_LOCKED(sc);
-	while ((if_getdrvflags(ifp) & IFF_DRV_RUNNING) != 0) {
+	for (n = 0; n < EQOS_RX_BUDGET; n++) {
+		if ((if_getdrvflags(ifp) & IFF_DRV_RUNNING) == 0)
+			return (false);
 		bus_dmamap_sync(q->rx.desc_tag, q->rx.desc_map,
 		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 		head = q->rx.head;
 		rdes3 = eqos_desc_status(&q->rx.desc_ring[head]);
 		if ((rdes3 & EQOS_RDES3_OWN) != 0)
-			break;
+			return (false);
 
 		slot = &q->rx.buf_map[head];
 		m = slot->mbuf;
@@ -1174,6 +1178,7 @@ eqos_rxintr(struct eqos_queue *q)
 		if_input(ifp, m);
 		EQOS_LOCK(sc);
 	}
+	return (true);
 }
 
 static void
@@ -1283,7 +1288,9 @@ static void
 eqos_intr(void *arg)
 {
 	struct eqos_softc *sc = arg;
+	struct eqos_queue *q;
 	uint32_t mac_status, mtl_status, dma_status, rx_tx_status;
+	u_int i, pending;
 
 	mac_status = RD4(sc, GMAC_MAC_INTERRUPT_STATUS);
 	mac_status &= RD4(sc, GMAC_MAC_INTERRUPT_ENABLE);
@@ -1293,21 +1300,34 @@ eqos_intr(void *arg)
 
 	mtl_status = RD4(sc, GMAC_MTL_INTERRUPT_STATUS);
 	EQOS_LOCK(sc);
-	for (u_int i = 0; i < sc->nqueues; i++) {
-		struct eqos_queue *q = &sc->queues[i];
-
+	for (i = 0; i < sc->nqueues; i++) {
 		if (mtl_status & (1U << i))
-			eqos_intr_mtl(q, mtl_status);
-		dma_status = RD4(sc, DMA_REG(q, GMAC_DMA_CHAN0_STATUS));
-		dma_status &= RD4(sc, DMA_REG(q, GMAC_DMA_CHAN0_INTR_ENABLE));
-		if (dma_status == 0)
-			continue;
-		WR4(sc, DMA_REG(q, GMAC_DMA_CHAN0_STATUS), dma_status);
-		if (dma_status & GMAC_DMA_CHAN0_STATUS_RI)
-			eqos_rxintr(q);
-		if (dma_status & GMAC_DMA_CHAN0_STATUS_TI)
-			eqos_txintr(q);
+			eqos_intr_mtl(&sc->queues[i], mtl_status);
 	}
+
+	/*
+	 * Input may generate replies on any TX queue. Revisit completions
+	 * between RX batches, even if a busy ring never becomes empty.
+	 * Keep polling each unfinished ring after acknowledging its IRQ.
+	 */
+	pending = 0;
+	do {
+		for (i = 0; i < sc->nqueues; i++) {
+			q = &sc->queues[i];
+			dma_status = RD4(sc, DMA_REG(q, GMAC_DMA_CHAN0_STATUS));
+			dma_status &= RD4(sc,
+			    DMA_REG(q, GMAC_DMA_CHAN0_INTR_ENABLE));
+			if (dma_status != 0)
+				WR4(sc, DMA_REG(q, GMAC_DMA_CHAN0_STATUS),
+				    dma_status);
+			if ((dma_status & GMAC_DMA_CHAN0_STATUS_TI) != 0)
+				eqos_txintr(q);
+			if ((dma_status & GMAC_DMA_CHAN0_STATUS_RI) != 0)
+				pending |= 1U << i;
+			if ((pending & (1U << i)) != 0 && !eqos_rxintr(q))
+				pending &= ~(1U << i);
+		}
+	} while (pending != 0);
 	EQOS_UNLOCK(sc);
 
 	if ((rx_tx_status = RD4(sc, GMAC_MAC_RX_TX_STATUS)))
