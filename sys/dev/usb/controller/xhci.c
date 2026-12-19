@@ -878,7 +878,8 @@ xhci_generic_done_sub(struct usb_xfer *xfer)
 			break;
 		}
 		/* Check for short transfer */
-		if (len > 0) {
+		if (len > 0 || (status == XHCI_TRB_ERROR_SHORT_PKT &&
+		    td->chain_next != NULL)) {
 			if (xfer->flags_int.short_frames_ok || 
 			    xfer->flags_int.isochronous_xfr ||
 			    xfer->flags_int.control_xfr) {
@@ -997,16 +998,16 @@ xhci_skip_transfer(struct usb_xfer *xfer)
 /*------------------------------------------------------------------------*
  *	xhci_find_transfer
  *
- * Find the queued USB transfer whose current TD contains the TRB
- * address reported by a transfer event.
+ * Find an event in the current hardware TD. A single USB frame can
+ * span several software descriptors connected by chained Link TRBs.
  *------------------------------------------------------------------------*/
 static struct usb_xfer *
 xhci_find_transfer(struct xhci_endpoint_ext *pepext, uint64_t td_event,
-    int64_t *poffset)
+    uint64_t *poffset)
 {
 	struct usb_xfer *xfer;
-	struct xhci_td *td;
-	int64_t offset;
+	struct xhci_td *td, *first;
+	uint64_t offset;
 	uint32_t mask;
 	uint16_t stream_id;
 	int i;
@@ -1018,31 +1019,28 @@ xhci_find_transfer(struct xhci_endpoint_ext *pepext, uint64_t td_event,
 
 			xfer = pepext->xfer[i +
 			    (XHCI_MAX_TRANSFERS * stream_id)];
-			td = xfer->td_transfer_cache;
+			first = xfer->td_transfer_cache;
+			for (td = first; td != NULL; td = td->chain_next) {
+				/* Include the Link TRB after the data TRBs. */
+				offset = td_event - td->td_self;
+				if (offset < (td->ntrb + 1) *
+				    sizeof(struct xhci_trb))
+					break;
+			}
 			if (td == NULL)
 				continue;
 
-			DPRINTFN(5, "Checking if 0x%016llx == "
-			    "(0x%016llx .. 0x%016llx)\n",
-			    (long long)td_event,
-			    (long long)td->td_self,
-			    (long long)td->td_self + sizeof(td->td_trb));
-
-			/*
-			 * NOTE: Some XHCI implementations might not trigger
-			 * an event on the last LINK TRB so we need to
-			 * consider both the last and second last event
-			 * address as conditions for a successful transfer.
-			 *
-			 * NOTE: We assume that the XHCI will only trigger one
-			 * event per chain of TRBs.
-			 */
-			offset = td_event - td->td_self;
-			if (offset >= 0 &&
-			    offset < (int64_t)sizeof(td->td_trb)) {
-				*poffset = offset;
-				return (xfer);
+			/* Earlier segments of this hardware TD completed. */
+			while (first != td) {
+				usb_pc_cpu_invalidate(first->page_cache);
+				first->status = XHCI_TRB_ERROR_SUCCESS;
+				first->remainder = 0;
+				usb_pc_cpu_flush(first->page_cache);
+				first = first->chain_next;
 			}
+			xfer->td_transfer_cache = td;
+			*poffset = offset;
+			return (xfer);
 		}
 	}
 	return (NULL);
@@ -1057,7 +1055,7 @@ xhci_check_transfer(struct xhci_softc *sc, struct xhci_trb *trb)
 	struct xhci_endpoint_ext *pepext;
 	struct usb_xfer *xfer;
 	struct xhci_td *td;
-	int64_t offset;
+	uint64_t offset;
 	uint64_t td_event;
 	uint32_t temp;
 	uint32_t remainder;
@@ -1158,7 +1156,8 @@ xhci_check_transfer(struct xhci_softc *sc, struct xhci_trb *trb)
 	 * 3) If there is no alternate next transfer,
 	 * a short packet also makes the transfer done
 	 */
-	if (td->remainder > 0) {
+	if (td->remainder > 0 || (status == XHCI_TRB_ERROR_SHORT_PKT &&
+	    td->chain_next != NULL)) {
 		if (td->alt_next == NULL) {
 			DPRINTF("short TD has no alternate next\n");
 			xhci_generic_done(xfer);
@@ -1899,13 +1898,12 @@ xhci_td_fill_link(struct xhci_td *td, struct xhci_td *td_next, bool chain)
 	struct xhci_trb *trb;
 	uint32_t dword;
 
+	td->chain_next = chain ? td_next : NULL;
 	trb = &td->td_trb[td->ntrb];
 	trb->qwTrb0 = td_next != NULL ? htole64(td_next->td_self) : 0;
 	trb->dwTrb2 = 0;
-	dword = XHCI_TRB_3_TYPE_SET(XHCI_TRB_TYPE_LINK) | XHCI_TRB_3_CYCLE_BIT |
-	    XHCI_TRB_3_IOC_BIT;
-	if (chain)
-		dword |= XHCI_TRB_3_CHAIN_BIT;
+	dword = XHCI_TRB_3_TYPE_SET(XHCI_TRB_TYPE_LINK) | XHCI_TRB_3_CYCLE_BIT;
+	dword |= chain ? XHCI_TRB_3_CHAIN_BIT : XHCI_TRB_3_IOC_BIT;
 	trb->dwTrb3 = htole32(dword);
 }
 
@@ -1991,13 +1989,11 @@ xhci_setup_normal_trbs(struct usb_page_cache *cache, uint32_t offset,
 		is_final = (cur_len == len);
 
 		/*
-		 * Last data TRB of each TD: add IOC so that the interrupt
-		 * handler gets an event to advance td_transfer_cache.  On
-		 * the frame's final data TRB additionally remove CHAIN and
-		 * clear the TD size.
+		 * Request one completion at the end of the hardware TD.
+		 * An intermediate IOC can be the only event reported.
 		 */
-		trb->dwTrb3 |= htole32(XHCI_TRB_3_IOC_BIT);
 		if (is_final) {
+			trb->dwTrb3 |= htole32(XHCI_TRB_3_IOC_BIT);
 			trb->dwTrb3 &= ~htole32(XHCI_TRB_3_CHAIN_BIT);
 			trb->dwTrb2 &= ~htole32(XHCI_TRB_2_TDSZ_SET(31));
 		}

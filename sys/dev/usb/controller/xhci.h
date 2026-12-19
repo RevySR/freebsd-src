@@ -385,7 +385,7 @@ struct xhci_td {
  * Extra information needed:
  */
 	uint64_t		td_self;
-	struct xhci_td		*next;
+	struct xhci_td		*chain_next;
 	struct xhci_td		*alt_next;
 	struct xhci_td		*obj_next;
 	struct usb_page_cache	*page_cache;
