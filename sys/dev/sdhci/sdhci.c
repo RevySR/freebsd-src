@@ -2021,7 +2021,7 @@ sdhci_start_data(struct sdhci_slot *slot, const struct mmc_data *data)
 		 * Interrupt aggregation: Mask border interrupt for the last
 		 * bounce buffer and unmask otherwise.
 		 */
-		if (data->len == sdma_bbufsz)
+		if (data->len <= sdma_bbufsz)
 			slot->intmask &= ~SDHCI_INT_DMA_END;
 		else
 			slot->intmask |= SDHCI_INT_DMA_END;
@@ -2354,10 +2354,18 @@ sdhci_data_irq(struct sdhci_slot *slot, uint32_t intmask)
 		} else
 			sdhci_transfer_pio(slot);
 	}
-	/* Handle DMA border. */
-	if (intmask & SDHCI_INT_DMA_END) {
+	/*
+	 * Transfer Complete takes precedence over the SDMA boundary
+	 * interrupt.  Finish the last buffer once, even when the host
+	 * reports both events on a short transfer.
+	 */
+	if ((intmask & (SDHCI_INT_DMA_END | SDHCI_INT_DATA_END)) ==
+	    SDHCI_INT_DMA_END) {
 		data = slot->curcmd->data;
 		sdma_bbufsz = slot->sdma_bbufsz;
+		if (slot->offset >= data->len ||
+		    data->len - slot->offset <= sdma_bbufsz)
+			return;
 
 		/* Unload DMA buffer ... */
 		left = data->len - slot->offset;
@@ -2386,7 +2394,7 @@ sdhci_data_irq(struct sdhci_slot *slot, uint32_t intmask)
 		 * Interrupt aggregation: Mask border interrupt for the last
 		 * bounce buffer.
 		 */
-		if (left == sdma_bbufsz) {
+		if (left <= sdma_bbufsz) {
 			slot->intmask &= ~SDHCI_INT_DMA_END;
 			WR4(slot, SDHCI_SIGNAL_ENABLE, slot->intmask);
 		}
