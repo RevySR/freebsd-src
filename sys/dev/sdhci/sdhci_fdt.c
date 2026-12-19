@@ -460,7 +460,9 @@ sdhci_fdt_attach(device_t dev)
 
 		slot->quirks = sc->quirks;
 		slot->caps = sc->caps;
-		slot->max_clk = sc->max_clk;
+		/* A fixed divider input is independent of max-frequency. */
+		if ((slot->opt & SDHCI_MAX_CLK_FIXED) == 0 || slot->max_clk == 0)
+			slot->max_clk = sc->max_clk;
 		slot->sdma_boundary = sc->sdma_boundary;
 
 		if (sdhci_init_slot(dev, slot, i) != 0) {
