@@ -1456,6 +1456,23 @@ dwc3_stop(struct dwc3_device *sc)
 	return (0);
 }
 
+static void
+dwc3_power_sleep(struct usb_bus *bus, uint32_t state)
+{
+	struct dwc3_device *sc = DWC3_BUS2SC(bus);
+	int error;
+
+	USB_BUS_LOCK(bus);
+	if (state == USB_HW_POWER_RESUME)
+		error = sc->powered ? dwc3_run(sc) : 0;
+	else
+		error = dwc3_stop(sc);
+	USB_BUS_UNLOCK(bus);
+	if (error != 0)
+		device_printf(bus->parent, "device power change failed: %d\n",
+		    error);
+}
+
 static const struct usb_device_descriptor dwc3_root_device = {
 	.bLength = sizeof(struct usb_device_descriptor),
 	.bDescriptorType = UDESC_DEVICE,
@@ -1647,6 +1664,7 @@ static const struct usb_bus_methods dwc3_dev_methods = {
 	.set_stall = dwc3_set_stall,
 	.clear_stall = dwc3_clear_stall,
 	.xfer_poll = dwc3_dev_poll,
+	.set_hw_power_sleep = dwc3_power_sleep,
 };
 
 int
