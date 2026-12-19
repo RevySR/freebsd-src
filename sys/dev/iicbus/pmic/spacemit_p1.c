@@ -7,9 +7,11 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/bus.h>
+#include <sys/clock.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/module.h>
+#include <sys/sx.h>
 #include <sys/sysctl.h>
 
 #include <machine/bus.h>
@@ -20,9 +22,12 @@
 #include <dev/iicbus/iiconf.h>
 #include <dev/regulator/regulator.h>
 
+#include "clock_if.h"
 #include "regdev_if.h"
 
+#define	P1_TIME		0x0d
 #define	P1_CTRL		0x1d
+#define	 RTC_EN		(1U << 2)
 #define	P1_BUCK		0x47
 #define	P1_ALDO		0x5b
 #define	P1_DLDO		0x67
@@ -88,6 +93,7 @@ static const struct p1_rail_def p1_rails[] = {
 };
 
 struct p1_softc {
+	struct sx lock;
 	phandle_t xref[nitems(p1_rails)];
 	u_int regulators;
 };
@@ -115,6 +121,78 @@ p1_update(device_t dev, uint8_t reg, uint8_t mask, uint8_t value)
 		return (error);
 	v = (v & ~mask) | value;
 	return (iic2errno(iicdev_writeto(dev, reg, &v, 1, IIC_WAIT)));
+}
+
+static int
+p1_gettime(device_t dev, struct timespec *ts)
+{
+	struct p1_softc *sc = device_get_softc(dev);
+	struct clocktime ct = {};
+	uint8_t ctrl, a[6], b[6];
+	int error, i;
+
+	sx_xlock(&sc->lock);
+	if ((error = p1_read(dev, P1_CTRL, &ctrl, 1)) != 0)
+		goto out;
+	if ((ctrl & RTC_EN) == 0) {
+		error = EINVAL;
+		goto out;
+	}
+	/* The counters can roll over during a multi-byte read. */
+	if ((error = p1_read(dev, P1_TIME, a, sizeof(a))) != 0)
+		goto out;
+	for (i = 0; i < 20; i++) {
+		if ((error = p1_read(dev, P1_TIME, b, sizeof(b))) != 0)
+			goto out;
+		if (memcmp(a, b, sizeof(a)) == 0)
+			break;
+		memcpy(a, b, sizeof(a));
+	}
+	if (i == 20) {
+		error = EIO;
+		goto out;
+	}
+	ct.sec = a[0] & 0x3f;
+	ct.min = a[1] & 0x3f;
+	ct.hour = a[2] & 0x1f;
+	ct.day = (a[3] & 0x1f) + 1;
+	ct.mon = (a[4] & 0x0f) + 1;
+	ct.year = 2000 + (a[5] & 0x3f);
+	clock_dbgprint_ct(dev, CLOCK_DBG_READ, &ct);
+	error = clock_ct_to_ts(&ct, ts);
+out:
+	sx_xunlock(&sc->lock);
+	return (error);
+}
+
+static int
+p1_settime(device_t dev, struct timespec *ts)
+{
+	struct p1_softc *sc = device_get_softc(dev);
+	struct clocktime ct;
+	uint8_t t[6];
+	int error;
+
+	clock_ts_to_ct(ts, &ct);
+	if (ct.year < 2000 || ct.year > 2063)
+		return (ERANGE);
+	t[0] = ct.sec;
+	t[1] = ct.min;
+	t[2] = ct.hour;
+	t[3] = ct.day - 1;
+	t[4] = ct.mon - 1;
+	t[5] = ct.year - 2000;
+
+	sx_xlock(&sc->lock);
+	error = p1_update(dev, P1_CTRL, RTC_EN, 0);
+	if (error == 0)
+		error = iic2errno(iicdev_writeto(dev, P1_TIME, t, sizeof(t),
+		    IIC_WAIT));
+	/* Do not start a partially written clock. */
+	if (error == 0)
+		error = p1_update(dev, P1_CTRL, RTC_EN, RTC_EN);
+	sx_xunlock(&sc->lock);
+	return (error);
 }
 
 static int
@@ -331,7 +409,7 @@ p1_probe(device_t dev)
 
 	if (!ofw_bus_status_okay(dev) || !ofw_bus_is_compatible(dev, "spacemit,p1"))
 		return (ENXIO);
-	device_set_desc(dev, "SpacemiT P1 PMIC");
+	device_set_desc(dev, "SpacemiT P1 PMIC and RTC");
 	return (BUS_PROBE_DEFAULT);
 }
 
@@ -345,10 +423,12 @@ p1_attach(device_t dev)
 	error = p1_read(dev, P1_CTRL, &v, 1);
 	if (error != 0)
 		return (error);
+	sx_init(&sc->lock, "P1 RTC");
 	p1_regulators(dev);
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "regulators", CTLFLAG_RD, &sc->regulators, 0, "Registered regulators");
+	clock_register(dev, 1000000);
 	return (0);
 }
 
@@ -364,6 +444,8 @@ static device_method_t p1_methods[] = {
 	DEVMETHOD(device_probe,		p1_probe),
 	DEVMETHOD(device_attach,	p1_attach),
 	DEVMETHOD(device_detach,	p1_detach),
+	DEVMETHOD(clock_gettime,	p1_gettime),
+	DEVMETHOD(clock_settime,	p1_settime),
 	DEVMETHOD(regdev_map,		p1_map),
 	DEVMETHOD_END
 };
