@@ -29,8 +29,10 @@ ufshci_attach(device_t dev)
 	ctrlr->config_hook.ich_func = ufshci_ctrlr_start_config_hook;
 	ctrlr->config_hook.ich_arg = ctrlr;
 
-	if (config_intrhook_establish(&ctrlr->config_hook) != 0)
+	if (config_intrhook_establish(&ctrlr->config_hook) != 0) {
+		ufshci_ctrlr_destruct(ctrlr, dev);
 		return (ENOMEM);
+	}
 
 	return (0);
 }
