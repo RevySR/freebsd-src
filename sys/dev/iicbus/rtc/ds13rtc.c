@@ -44,9 +44,10 @@
  * - DS1388 = Rtc, watchdog timer, 512 bytes eeprom (not sram).
  *
  * All supported devices provide timekeeping. The DS1307 also exposes its
- * 56 bytes of battery-backed RAM.
+ * 56 bytes of battery-backed RAM and a programmable square-wave output.
  */
 
+#include "opt_clk.h"
 #include "opt_nvmem.h"
 #include "opt_platform.h"
 
@@ -67,6 +68,9 @@
 #include <dev/ofw/openfirm.h>
 #include <dev/ofw/ofw_bus.h>
 #include <dev/ofw/ofw_bus_subr.h>
+#ifdef DEV_CLK
+#include <dev/clk/clk.h>
+#endif
 #endif
 
 #include "clock_if.h"
@@ -87,6 +91,8 @@
 #define	DS13xx_R_NONE		0xff	/* Placeholder */
 
 #define	DS130x_R_CONTROL	0x07
+#define	DS1307_SQWE		0x10
+#define	DS1307_RS		0x03
 #define	DS1307_RAM_START	0x08
 #define	DS1307_RAM_SIZE		56
 #define	DS133x_R_CONTROL	0x0e
@@ -174,6 +180,7 @@ struct ds13rtc_softc {
 	uint8_t		osfaddr;	/* Address of register with OSF */
 	bool		use_ampm;	/* Use AM/PM mode. */
 	bool		use_century;	/* Use the Century bit. */
+	bool		sqw_registered;
 	bool		is_binary_counter; /* Chip has 32-bit binary counter. */
 };
 
@@ -221,6 +228,140 @@ write_reg(struct ds13rtc_softc *sc, uint8_t reg, uint8_t val)
 
 	return (iicdev_writeto(sc->dev, reg, &val, sizeof(val), IIC_WAIT));
 }
+
+#if defined(DEV_CLK) && defined(FDT)
+static const uint32_t ds1307_rates[] = { 1, 4096, 8192, 32768 };
+
+static int
+ds1307_sqw_read(struct clknode *clk, uint8_t *ctl)
+{
+	struct ds13rtc_softc *sc;
+
+	sc = device_get_softc(clknode_get_device(clk));
+	return (iic2errno(read_reg(sc, DS130x_R_CONTROL, ctl)));
+}
+
+static int
+ds1307_sqw_update(struct clknode *clk, uint8_t mask, uint8_t val)
+{
+	struct ds13rtc_softc *sc;
+	uint8_t ctl;
+	int error;
+
+	error = ds1307_sqw_read(clk, &ctl);
+	if (error != 0 || (ctl & mask) == val)
+		return (error);
+	sc = device_get_softc(clknode_get_device(clk));
+	return (iic2errno(write_reg(sc, DS130x_R_CONTROL, (ctl & ~mask) | val)));
+}
+
+static int
+ds1307_sqw_recalc(struct clknode *clk, uint64_t *freq)
+{
+	uint8_t ctl;
+	int error;
+
+	error = ds1307_sqw_read(clk, &ctl);
+	if (error == 0)
+		*freq = ds1307_rates[ctl & DS1307_RS];
+	return (error);
+}
+
+static int
+ds1307_sqw_set_freq(struct clknode *clk, uint64_t fin __unused,
+    uint64_t *freq, int flags, int *done)
+{
+	uint64_t diff, best, rate;
+	u_int i, sel;
+
+	*done = 1;
+	best = UINT64_MAX;
+	sel = 0;
+	for (i = 0; i < nitems(ds1307_rates); i++) {
+		rate = ds1307_rates[i];
+		if (rate < *freq && !(flags & CLK_SET_ROUND_DOWN))
+			continue;
+		if (rate > *freq && !(flags & CLK_SET_ROUND_UP))
+			continue;
+		diff = rate > *freq ? rate - *freq : *freq - rate;
+		if (diff < best) {
+			sel = i;
+			best = diff;
+		}
+	}
+	if (best == UINT64_MAX)
+		return (ERANGE);
+	*freq = ds1307_rates[sel];
+	if ((flags & CLK_SET_DRYRUN) != 0)
+		return (0);
+	return (ds1307_sqw_update(clk, DS1307_RS, sel));
+}
+
+static int
+ds1307_sqw_set_gate(struct clknode *clk, bool on)
+{
+
+	return (ds1307_sqw_update(clk, DS1307_SQWE, on ? DS1307_SQWE : 0));
+}
+
+static int
+ds1307_sqw_get_gate(struct clknode *clk, bool *on)
+{
+	uint8_t ctl;
+	int error;
+
+	error = ds1307_sqw_read(clk, &ctl);
+	if (error == 0)
+		*on = (ctl & DS1307_SQWE) != 0;
+	return (error);
+}
+
+static clknode_method_t ds1307_sqw_methods[] = {
+	CLKNODEMETHOD(clknode_recalc_freq,	ds1307_sqw_recalc),
+	CLKNODEMETHOD(clknode_set_freq,		ds1307_sqw_set_freq),
+	CLKNODEMETHOD(clknode_set_gate,		ds1307_sqw_set_gate),
+	CLKNODEMETHOD(clknode_get_gate,		ds1307_sqw_get_gate),
+	CLKNODEMETHOD_END
+};
+DEFINE_CLASS_1(ds1307_sqw, ds1307_sqw_class, ds1307_sqw_methods, 0,
+    clknode_class);
+
+static int
+ds1307_sqw_register(struct ds13rtc_softc *sc)
+{
+	struct clknode_init_def def = {};
+	struct clkdom *dom;
+	struct clknode *clk;
+	phandle_t node;
+	pcell_t cells;
+	char name[64];
+	uint8_t ctl;
+	int n, error;
+
+	node = ofw_bus_get_node(sc->dev);
+	if (node <= 0)
+		return (0);
+	error = read_reg(sc, DS130x_R_CONTROL, &ctl);
+	if (error != 0)
+		return (iic2errno(error));
+	n = OF_getprop(node, "clock-output-names", name, sizeof(name));
+	if (n < 2 || n > sizeof(name) || name[n - 1] != '\0')
+		snprintf(name, sizeof(name), "%s_sqw", device_get_nameunit(sc->dev));
+	def.name = name;
+	if (OF_getencprop(node, "#clock-cells", &cells, sizeof(cells)) ==
+	    sizeof(cells) && cells == 0)
+		def.id = 1;
+	/* Preserve a running output that was enabled before attachment. */
+	if ((ctl & DS1307_SQWE) != 0)
+		def.flags = CLK_NODE_CANNOT_STOP;
+	dom = clkdom_create(sc->dev);
+	clk = clknode_create(dom, &ds1307_sqw_class, &def);
+	if (clk == NULL || clknode_register(dom, clk) == NULL)
+		return (ENXIO);
+	sc->sqw_registered = true;
+	return (clkdom_finit(dom));
+}
+#endif
 
 static int
 read_timeregs(struct ds13rtc_softc *sc, struct time_regs *tregs)
@@ -274,15 +415,18 @@ ds13rtc_start(void *arg)
 	sc = arg;
 
 	/*
-	 * Every chip in this family can be usefully initialized by writing 0 to
-	 * the control register, except DS1375 which has an external oscillator
-	 * controlled by values in the ctlreg that we know nothing about, so
-	 * we'd best leave them alone.  For all other chips, writing 0 enables
-	 * the oscillator, disables signals/outputs in battery-backed mode
-	 * (saves power) and disables features like watchdog timers and alarms.
+	 * Preserve the DS1307 square-wave selection and output level.
+	 * DS1375 uses an external oscillator.  Other variants need their
+	 * control register cleared to disable alarms and watchdogs.
 	 */
 	switch (sc->chiptype) {
 	case TYPE_DS1307:
+		ctlreg = DS13xx_R_NONE;
+#if defined(DEV_CLK) && defined(FDT)
+		if (ds1307_sqw_register(sc) != 0)
+			device_printf(sc->dev, "cannot register SQW clock\n");
+#endif
+		break;
 	case TYPE_DS1308:
 	case TYPE_DS1338:
 	case TYPE_DS1340:
@@ -658,9 +802,12 @@ ds13rtc_attach(device_t dev)
 static int
 ds13rtc_detach(device_t dev)
 {
-#if defined(DEV_NVMEM) && defined(FDT)
 	struct ds13rtc_softc *sc = device_get_softc(dev);
 
+	/* Clock nodes retain a reference to their provider. */
+	if (sc->sqw_registered)
+		return (EBUSY);
+#if defined(DEV_NVMEM) && defined(FDT)
 	if (sc->chiptype == TYPE_DS1307)
 		OF_device_register_xref(OF_xref_from_node(ofw_bus_get_node(dev)),
 		    NULL);
