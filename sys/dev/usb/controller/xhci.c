@@ -1370,7 +1370,11 @@ retry:
 		err = 0;
 	}
 	if (err != 0) {
-		DPRINTF("Command timeout!\n");
+		temp = le32toh(trb->dwTrb3);
+		device_printf(sc->sc_bus.parent,
+		    "command %u timed out (slot %u, endpoint %u, ring %u)\n",
+		    XHCI_TRB_3_TYPE_GET(temp), XHCI_TRB_3_SLOT_GET(temp),
+		    XHCI_TRB_3_EP_GET(temp), sc->sc_command_idx);
 		/*
 		 * After some weeks of continuous operation, it has
 		 * been observed that the ASMedia Technology, ASM1042
