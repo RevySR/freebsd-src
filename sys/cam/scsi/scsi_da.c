@@ -3368,6 +3368,14 @@ bailout:
 	return (error);
 }
 
+static bool
+da_mode_sense_dbd(struct cam_periph *periph)
+{
+
+	/* UFS requires Disable Block Descriptors in MODE SENSE(10). */
+	return (periph->path->device->transport == XPORT_UFSHCI);
+}
+
 static void
 dastart(struct cam_periph *periph, union ccb *start_ccb)
 {
@@ -3614,7 +3622,7 @@ out:
 				    /*retries*/ da_retry_count,
 				    /*cbfcnp*/ dadone_probewp,
 				    /*tag_action*/ MSG_SIMPLE_Q_TAG,
-				    /*dbd*/ FALSE,
+				    da_mode_sense_dbd(periph),
 				    /*pc*/ SMS_PAGE_CTRL_CURRENT,
 				    /*page*/ softc->mode_page,
 				    /*param_buf*/ mode_buf,
@@ -3816,7 +3824,7 @@ out:
 		    /*retries*/4,
 		    dadone_probecache,
 		    MSG_SIMPLE_Q_TAG,
-		    /*dbd*/FALSE,
+		    da_mode_sense_dbd(periph),
 		    SMS_PAGE_CTRL_CURRENT,
 		    SMS_CACHE_PAGE,
 		    mode_buf,
