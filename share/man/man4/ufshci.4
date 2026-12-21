@@ -16,7 +16,7 @@
 .Sh SYNOPSIS
 .Cd device ufshci
 .Pp
-In
+On systems that provide the loadable module, add the following line to
 .Xr loader.conf 5 :
 .Cd ufshci_load="YES"
 .Sh DESCRIPTION
@@ -36,22 +36,25 @@ Support for the SCSI command set
 .It
 Operation in the legacy single-doorbell queue mode
 .It
-Support for the PCI Express bus
+PCI Express, ACPI and Flattened Device Tree (FDT) attachment
 .El
 .Pp
 After initialization, the controller is registered with the
 .Xr cam 4
 subsystem and its logical unit appears as the device node
 .Pa /dev/daX .
-.Pp
-The driver is under active development; upcoming work includes full
-UFS 4.1 feature coverage, additional power-management modes, and
-ACPI/FDT-based attach support.
 .Sh HARDWARE
 The
 .Nm
 driver supports both host controllers and devices implementing the
 Universal Flash Storage Host Controller Interface 4.1 and earlier.
+.Pp
+The RISC-V
+.Dv GENERIC
+kernel includes the driver for the SpacemiT K3 host controller.
+The driver matches the
+.Dq spacemit,k3-ufshc
+compatible string in the device tree.
 .Sh LOADER TUNABLES
 The
 .Nm

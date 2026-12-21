@@ -1000,7 +1000,8 @@ MLINKS+=hwt.4	spe.4
 .endif
 .endif
 
-.if ${MACHINE_CPUARCH} == "amd64" || ${MACHINE_CPUARCH} == "aarch64"
+.if ${MACHINE_CPUARCH} == "amd64" || ${MACHINE_CPUARCH} == "aarch64" || \
+    ${MACHINE_CPUARCH} == "riscv"
 _ufshci.4=	ufshci.4
 .endif
 
