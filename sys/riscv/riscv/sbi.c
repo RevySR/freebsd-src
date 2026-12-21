@@ -228,52 +228,39 @@ sbi_send_ipi(const cpuset_t *harts)
 }
 
 void
-sbi_remote_fence_i(const u_long *hart_mask)
+sbi_remote_fence_i(const cpuset_t *harts)
 {
-	struct sbi_ret ret __diagused;
 
-	/* Use the RFENCE legacy replacement extension, if available. */
-	if (has_rfnc_extension) {
-		ret = SBI_CALL2(SBI_EXT_ID_RFNC, SBI_RFNC_REMOTE_FENCE_I,
-		    *hart_mask, 0);
-		MPASS(ret.error == SBI_SUCCESS);
-	} else {
-		(void)SBI_CALL1(SBI_REMOTE_FENCE_I, 0, (uint64_t)hart_mask);
-	}
+	if (has_rfnc_extension)
+		sbi_call_harts(SBI_EXT_ID_RFNC, SBI_RFNC_REMOTE_FENCE_I,
+		    harts, 0, 0, 0);
+	else
+		(void)SBI_CALL1(SBI_REMOTE_FENCE_I, 0, (uint64_t)harts->__bits);
 }
 
 void
-sbi_remote_sfence_vma(const u_long *hart_mask, u_long start, u_long size)
+sbi_remote_sfence_vma(const cpuset_t *harts, u_long start, u_long size)
 {
-	struct sbi_ret ret __diagused;
 
-	/* Use the RFENCE legacy replacement extension, if available. */
-	if (has_rfnc_extension) {
-		ret = SBI_CALL4(SBI_EXT_ID_RFNC, SBI_RFNC_REMOTE_SFENCE_VMA,
-		    *hart_mask, 0, start, size);
-		MPASS(ret.error == SBI_SUCCESS);
-	} else {
-		(void)SBI_CALL3(SBI_REMOTE_SFENCE_VMA, 0, (uint64_t)hart_mask,
-		    start, size);
-	}
+	if (has_rfnc_extension)
+		sbi_call_harts(SBI_EXT_ID_RFNC, SBI_RFNC_REMOTE_SFENCE_VMA,
+		    harts, start, size, 0);
+	else
+		(void)SBI_CALL3(SBI_REMOTE_SFENCE_VMA, 0,
+		    (uint64_t)harts->__bits, start, size);
 }
 
 void
-sbi_remote_sfence_vma_asid(const u_long *hart_mask, u_long start, u_long size,
+sbi_remote_sfence_vma_asid(const cpuset_t *harts, u_long start, u_long size,
     u_long asid)
 {
-	struct sbi_ret ret __diagused;
 
-	/* Use the RFENCE legacy replacement extension, if available. */
-	if (has_rfnc_extension) {
-		ret = SBI_CALL5(SBI_EXT_ID_RFNC,
-		    SBI_RFNC_REMOTE_SFENCE_VMA_ASID, *hart_mask, 0, start,
-		    size, asid);
-		MPASS(ret.error == SBI_SUCCESS);
-	} else {
+	if (has_rfnc_extension)
+		sbi_call_harts(SBI_EXT_ID_RFNC, SBI_RFNC_REMOTE_SFENCE_VMA_ASID,
+		    harts, start, size, asid);
+	else
 		(void)SBI_CALL4(SBI_REMOTE_SFENCE_VMA_ASID, 0,
-		    (uint64_t)hart_mask, start, size, asid);
-	}
+		    (uint64_t)harts->__bits, start, size, asid);
 }
 
 int

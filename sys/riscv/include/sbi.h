@@ -183,9 +183,9 @@ void sbi_set_timer(uint64_t val);
 void sbi_send_ipi(const cpuset_t *harts);
 
 /* RFENCE extension functions. */
-void sbi_remote_fence_i(const u_long *hart_mask);
-void sbi_remote_sfence_vma(const u_long *hart_mask, u_long start, u_long size);
-void sbi_remote_sfence_vma_asid(const u_long *hart_mask, u_long start,
+void sbi_remote_fence_i(const cpuset_t *harts);
+void sbi_remote_sfence_vma(const cpuset_t *harts, u_long start, u_long size);
+void sbi_remote_sfence_vma_asid(const cpuset_t *harts, u_long start,
     u_long size, u_long asid);
 
 /* Hart State Management extension functions. */

@@ -1098,7 +1098,7 @@ pmap_invalidate_page_sbi(pmap_t pmap, vm_offset_t va)
 	CPU_CLR(PCPU_GET(hart), &mask);
 	fence();
 	if (!CPU_EMPTY(&mask) && smp_started)
-		sbi_remote_sfence_vma(mask.__bits, va, 1);
+		sbi_remote_sfence_vma(&mask, va, 1);
 	sfence_vma_page(va);
 	sched_unpin();
 }
@@ -1113,7 +1113,7 @@ pmap_invalidate_range_sbi(pmap_t pmap, vm_offset_t sva, vm_offset_t eva)
 	CPU_CLR(PCPU_GET(hart), &mask);
 	fence();
 	if (!CPU_EMPTY(&mask) && smp_started)
-		sbi_remote_sfence_vma(mask.__bits, sva, eva - sva + 1);
+		sbi_remote_sfence_vma(&mask, sva, eva - sva + 1);
 
 	/*
 	 * Might consider a loop of sfence_vma_page() for a small
@@ -1225,7 +1225,7 @@ pmap_invalidate_all(pmap_t pmap)
 			    smp_no_rendezvous_barrier, pmap_remote_tlb,
 			    smp_no_rendezvous_barrier, NULL);
 		else
-			sbi_remote_sfence_vma(mask.__bits, 0, 0);
+			sbi_remote_sfence_vma(&mask, 0, 0);
 	}
 	sfence_vma();
 	sched_unpin();
@@ -5488,7 +5488,7 @@ pmap_sync_icache(pmap_t pmap, vm_offset_t va, vm_size_t sz)
 			    smp_no_rendezvous_barrier, NULL);
 		else
 #endif
-			sbi_remote_fence_i(mask.__bits);
+			sbi_remote_fence_i(&mask);
 	}
 	sched_unpin();
 }
