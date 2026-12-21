@@ -60,6 +60,7 @@
 #define K3_PDMA_DCMD_DST_FLOW (1U << 28)
 #define K3_PDMA_DCMD_ENDIRQ (1U << 21)
 #define K3_PDMA_DCMD_BURST8 (1U << 16)
+#define K3_PDMA_DCMD_BURST16 (2U << 16)
 #define K3_PDMA_DCMD_BURST32 (3U << 16)
 #define K3_PDMA_DCMD_WIDTH1 (1U << 14)
 #define K3_PDMA_DCMD_WIDTH2 (2U << 14)
@@ -102,6 +103,7 @@ struct k3pdma_chan {
     uint32_t bytes;
     uint32_t page_start;
     uint32_t period;
+    uint32_t burst;
     bool running;
     bool notifying;
     bool mapped;
@@ -341,7 +343,7 @@ k3pdma_link(struct k3pdma_desc *desc, bus_addr_t next)
 /* Keep the next memory address aligned when splitting a long segment. */
 static size_t
 k3pdma_block(struct k3pdma_desc *desc, const struct xdma_sglist *sg,
-    size_t offset, size_t len, bool *unaligned)
+    size_t offset, size_t len, uint32_t burst, bool *unaligned)
 {
     bus_addr_t src, dst, mem;
     uint32_t cmd;
@@ -355,12 +357,12 @@ k3pdma_block(struct k3pdma_desc *desc, const struct xdma_sglist *sg,
         dst += offset;
         mem = dst;
         cmd = K3_PDMA_DCMD_DST_INC | K3_PDMA_DCMD_SRC_FLOW |
-            K3_PDMA_DCMD_BURST8 | k3pdma_width(sg->src_width);
+            burst | k3pdma_width(sg->src_width);
     } else if (sg->direction == XDMA_MEM_TO_DEV) {
         src += offset;
         mem = src;
         cmd = K3_PDMA_DCMD_SRC_INC | K3_PDMA_DCMD_DST_FLOW |
-            K3_PDMA_DCMD_BURST8 | k3pdma_width(sg->dst_width);
+            burst | k3pdma_width(sg->dst_width);
     } else {
         src += offset;
         dst += offset;
@@ -424,7 +426,7 @@ k3pdma_start(struct k3pdma_chan *chan)
         sg = &chan->sg[chan->cursor];
         desc = &chan->desc[i];
         len = k3pdma_block(desc, sg, chan->offset, sg->len - chan->offset,
-            &unaligned);
+            chan->burst, &unaligned);
         chan->offset += len;
         chan->bytes += len;
         if (chan->offset == sg->len) {
@@ -497,6 +499,7 @@ k3pdma_channel_submit_sg(device_t dev, xdma_channel_t *xchan,
         return (EBUSY);
     }
     chan->sg = sg;
+    chan->burst = K3_PDMA_DCMD_BURST8;
     chan->period = 0;
     chan->nseg = nseg;
     chan->cursor = 0;
@@ -591,7 +594,7 @@ k3pdma_cyclic(struct k3pdma_chan *chan)
         while (offset < end) {
             desc = &chan->desc[chan->ndesc++];
             len = k3pdma_block(desc, sg, offset, end - offset,
-                &unaligned);
+                chan->burst, &unaligned);
             offset += len;
             if (offset == end)
                 desc->dcmd |= htole32(K3_PDMA_DCMD_ENDIRQ);
@@ -614,6 +617,7 @@ k3pdma_channel_request(device_t dev, xdma_channel_t *xchan,
     struct k3pdma_softc *sc = chan->sc;
     struct xdma_sglist sg;
     size_t blocks;
+    uint32_t burst;
     int error;
 
     if (req->req_type != XR_TYPE_PHYS ||
@@ -626,12 +630,27 @@ k3pdma_channel_request(device_t dev, xdma_channel_t *xchan,
     case XDMA_MEMCPY:
         if (req->direction != XDMA_MEM_TO_MEM)
             return (EINVAL);
+        burst = K3_PDMA_DCMD_BURST32;
         break;
     case XDMA_CYCLIC:
     case XDMA_FIFO:
         if (req->direction != XDMA_MEM_TO_DEV &&
             req->direction != XDMA_DEV_TO_MEM)
             return (EINVAL);
+        switch (req->burst_bytes) {
+        case 0:
+        case 8:
+            burst = K3_PDMA_DCMD_BURST8;
+            break;
+        case 16:
+            burst = K3_PDMA_DCMD_BURST16;
+            break;
+        case 32:
+            burst = K3_PDMA_DCMD_BURST32;
+            break;
+        default:
+            return (EINVAL);
+        }
         break;
     default:
         return (EOPNOTSUPP);
@@ -667,6 +686,7 @@ k3pdma_channel_request(device_t dev, xdma_channel_t *xchan,
         return (EBUSY);
     }
     chan->period = req->operation == XDMA_CYCLIC ? req->block_len : 0;
+    chan->burst = burst;
     chan->direct = sg;
     chan->sg = &chan->direct;
     chan->nseg = 1;

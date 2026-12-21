@@ -108,6 +108,7 @@ struct xdma_request {
 	bus_addr_t			dst_addr;
 	uint8_t				src_width;
 	uint8_t				dst_width;
+	uint8_t				burst_bytes;	/* Peripheral, 0 for default */
 	bus_size_t			block_num;
 	bus_size_t			block_len;
 	xdma_transfer_status_t		status;
