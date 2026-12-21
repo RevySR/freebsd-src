@@ -1260,7 +1260,9 @@ scsiserial(struct cam_device *device, int task_attr, int retry_count,
 {
 	union ccb *ccb;
 	struct scsi_vpd_unit_serial_number *serial_buf;
-	char serial_num[SVPD_SERIAL_NUM_SIZE + 1];
+	char serial_num[2 * SVPD_SERIAL_NUM_SIZE + 1];
+	struct sbuf sb;
+	size_t len, maxlen;
 	int error = 0;
 
 	ccb = cam_getccb(device);
@@ -1312,6 +1314,7 @@ scsiserial(struct cam_device *device, int task_attr, int retry_count,
 		}
 	}
 
+	len = ccb->csio.dxfer_len - ccb->csio.resid;
 	cam_freeccb(ccb);
 
 	if (error != 0) {
@@ -1319,15 +1322,27 @@ scsiserial(struct cam_device *device, int task_attr, int retry_count,
 		return (error);
 	}
 
-	bcopy(serial_buf->serial_num, serial_num, serial_buf->length);
-	serial_num[serial_buf->length] = '\0';
+	if (len > sizeof(*serial_buf) ||
+	    len < __offsetof(struct scsi_vpd_unit_serial_number, serial_num) +
+	    serial_buf->length) {
+		warnx("Invalid unit serial number page length");
+		free(serial_buf);
+		return (1);
+	}
 
+	maxlen = SIZE_MAX;
 	if ((arglist & CAM_ARG_GET_STDINQ)
-	 || (arglist & CAM_ARG_GET_XFERRATE))
+	 || (arglist & CAM_ARG_GET_XFERRATE)) {
 		fprintf(stdout, "%s%d: Serial Number ",
 			device->device_name, device->dev_unit_num);
+		maxlen = CAM_SERIAL_DISPLAY_LEN;
+	}
 
-	fprintf(stdout, "%.60s\n", serial_num);
+	sbuf_new(&sb, serial_num, sizeof(serial_num), SBUF_FIXEDLEN);
+	cam_serial_sbuf(&sb, serial_buf->serial_num, serial_buf->length, maxlen);
+	sbuf_finish(&sb);
+	puts(sbuf_data(&sb));
+	sbuf_delete(&sb);
 
 	free(serial_buf);
 
