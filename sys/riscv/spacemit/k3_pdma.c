@@ -101,6 +101,7 @@ struct k3pdma_chan {
     size_t offset;
     uint32_t bytes;
     uint32_t page_start;
+    uint32_t period;
     bool running;
     bool notifying;
     bool mapped;
@@ -340,15 +341,13 @@ k3pdma_link(struct k3pdma_desc *desc, bus_addr_t next)
 /* Keep the next memory address aligned when splitting a long segment. */
 static size_t
 k3pdma_block(struct k3pdma_desc *desc, const struct xdma_sglist *sg,
-    size_t offset, bool *unaligned)
+    size_t offset, size_t len, bool *unaligned)
 {
     bus_addr_t src, dst, mem;
     uint32_t cmd;
-    size_t len;
 
     src = sg->src_addr;
     dst = sg->dst_addr;
-    len = sg->len - offset;
     if (len > K3_PDMA_DCMD_LENGTH_MASK)
         len = rounddown2(K3_PDMA_DCMD_LENGTH_MASK, K3_PDMA_ALIGNMENT);
 
@@ -424,7 +423,8 @@ k3pdma_start(struct k3pdma_chan *chan)
     for (i = 0; i < K3_PDMA_CAPACITY; i++) {
         sg = &chan->sg[chan->cursor];
         desc = &chan->desc[i];
-        len = k3pdma_block(desc, sg, chan->offset, &unaligned);
+        len = k3pdma_block(desc, sg, chan->offset, sg->len - chan->offset,
+            &unaligned);
         chan->offset += len;
         chan->bytes += len;
         if (chan->offset == sg->len) {
@@ -497,6 +497,7 @@ k3pdma_channel_submit_sg(device_t dev, xdma_channel_t *xchan,
         return (EBUSY);
     }
     chan->sg = sg;
+    chan->period = 0;
     chan->nseg = nseg;
     chan->cursor = 0;
     chan->offset = 0;
@@ -573,6 +574,37 @@ k3pdma_received(struct k3pdma_chan *chan, uint32_t *bytes)
     return (EIO);
 }
 
+/* A period may span several descriptors. Only the final one interrupts. */
+static void
+k3pdma_cyclic(struct k3pdma_chan *chan)
+{
+    const struct xdma_sglist *sg = &chan->direct;
+    struct k3pdma_desc *desc;
+    size_t end, offset, len;
+    bool unaligned;
+
+    unaligned = false;
+    chan->ndesc = 0;
+    offset = 0;
+    while (offset < sg->len) {
+        end = offset + chan->period;
+        while (offset < end) {
+            desc = &chan->desc[chan->ndesc++];
+            len = k3pdma_block(desc, sg, offset, end - offset,
+                &unaligned);
+            offset += len;
+            if (offset == end)
+                desc->dcmd |= htole32(K3_PDMA_DCMD_ENDIRQ);
+            if (offset == sg->len)
+                k3pdma_link(desc, chan->desc_addr);
+            else
+                k3pdma_link(desc, chan->desc_addr +
+                    chan->ndesc * sizeof(*desc));
+        }
+    }
+    k3pdma_run(chan, unaligned, true);
+}
+
 /* Physical xDMA requests contain bus addresses mapped by the consumer. */
 static int
 k3pdma_channel_request(device_t dev, xdma_channel_t *xchan,
@@ -581,6 +613,7 @@ k3pdma_channel_request(device_t dev, xdma_channel_t *xchan,
     struct k3pdma_chan *chan = xchan->chan;
     struct k3pdma_softc *sc = chan->sc;
     struct xdma_sglist sg;
+    size_t blocks;
     int error;
 
     if (req->req_type != XR_TYPE_PHYS ||
@@ -594,6 +627,7 @@ k3pdma_channel_request(device_t dev, xdma_channel_t *xchan,
         if (req->direction != XDMA_MEM_TO_MEM)
             return (EINVAL);
         break;
+    case XDMA_CYCLIC:
     case XDMA_FIFO:
         if (req->direction != XDMA_MEM_TO_DEV &&
             req->direction != XDMA_DEV_TO_MEM)
@@ -613,12 +647,26 @@ k3pdma_channel_request(device_t dev, xdma_channel_t *xchan,
     error = k3pdma_validate(&sg, chan->request != NULL);
     if (error != 0)
         return (error);
+    if (req->operation == XDMA_CYCLIC) {
+        sg.len = req->block_len;
+        error = k3pdma_validate(&sg, chan->request != NULL);
+        if (error != 0)
+            return (error);
+        blocks = 1;
+        if (sg.len > K3_PDMA_DCMD_LENGTH_MASK)
+            blocks += howmany(sg.len - K3_PDMA_DCMD_LENGTH_MASK,
+                rounddown2(K3_PDMA_DCMD_LENGTH_MASK, K3_PDMA_ALIGNMENT));
+        if (req->block_num > K3_PDMA_CAPACITY / blocks)
+            return (EFBIG);
+        sg.len *= req->block_num;
+    }
 
     mtx_lock(&sc->lock);
     if (chan->sg != NULL) {
         mtx_unlock(&sc->lock);
         return (EBUSY);
     }
+    chan->period = req->operation == XDMA_CYCLIC ? req->block_len : 0;
     chan->direct = sg;
     chan->sg = &chan->direct;
     chan->nseg = 1;
@@ -642,8 +690,12 @@ k3pdma_channel_control(device_t dev, xdma_channel_t *xchan, int command)
         error = 0;
         if (chan->sg == NULL)
             error = EINVAL;
-        else if (!chan->running)
-            k3pdma_start(chan);
+        else if (!chan->running) {
+            if (chan->period != 0)
+                k3pdma_cyclic(chan);
+            else
+                k3pdma_start(chan);
+        }
         break;
     case XDMA_CMD_TERMINATE:
         error = k3pdma_stop(chan);
@@ -667,6 +719,18 @@ k3pdma_channel_control(device_t dev, xdma_channel_t *xchan, int command)
 }
 
 static void
+k3pdma_notify(struct k3pdma_chan *chan, xdma_transfer_status_t *status)
+{
+
+    /* xdma_callback() can submit the next batch synchronously. */
+    chan->notifying = true;
+    mtx_unlock(&chan->sc->lock);
+    xdma_callback(chan->xchan, status);
+    mtx_lock(&chan->sc->lock);
+    chan->notifying = false;
+}
+
+static void
 k3pdma_intr(void *arg)
 {
     struct k3pdma_softc *sc = arg;
@@ -685,13 +749,20 @@ k3pdma_intr(void *arg)
         k3pdma_write(sc, K3_PDMA_DCSR(i), dcsr);
         if (!chan->running || (dcsr & K3_PDMA_DCSR_DONE) == 0)
             continue;
+        if (chan->period != 0 && (dcsr & K3_PDMA_DCSR_RUN) != 0 &&
+            (dcsr & K3_PDMA_DCSR_DONE) == K3_PDMA_DCSR_ENDINTR) {
+            status.error = 0;
+            status.transferred = chan->period;
+            k3pdma_notify(chan, &status);
+            continue;
+        }
         if (k3pdma_stop(chan) != 0) {
             device_printf(sc->dev, "channel %u did not stop\n", i);
             continue;
         }
         status.error = 0;
         status.transferred = 0;
-        if ((dcsr & K3_PDMA_DCSR_BUSERR) != 0)
+        if (chan->period != 0 || (dcsr & K3_PDMA_DCSR_BUSERR) != 0)
             status.error = EIO;
         else if ((dcsr & (K3_PDMA_DCSR_EORINTR |
             K3_PDMA_DCSR_ENDINTR)) == K3_PDMA_DCSR_EORINTR)
@@ -706,12 +777,7 @@ k3pdma_intr(void *arg)
             k3pdma_retire(chan->xchan, chan->sg, chan->nseg,
                 status.error, status.transferred);
         chan->sg = NULL;
-        /* xdma_callback() can submit the next batch synchronously. */
-        chan->notifying = true;
-        mtx_unlock(&sc->lock);
-        xdma_callback(chan->xchan, &status);
-        mtx_lock(&sc->lock);
-        chan->notifying = false;
+        k3pdma_notify(chan, &status);
     }
     mtx_unlock(&sc->lock);
 }
