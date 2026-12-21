@@ -109,6 +109,14 @@ k3_ccu_unit(device_t dev)
 #define	APBC_SSP_BCLK_SHIFT	3
 #define	APBC_SSPA5_CLK_RST	0x164
 #define	APMU_UFS_CLK_RES_CTRL	0x268
+#define	APMU_CCI550_CLK_CTRL	0x300
+#define	APMU_CPU_C0_CLK_CTRL	0x38c
+#define	APMU_CPU_C1_CLK_CTRL	0x390
+#define	APMU_CPU_C2_CLK_CTRL	0x394
+#define	APMU_CPU_C3_CLK_CTRL	0x208
+#define	APMU_CPU_C1_PLL3	(1U << 13)
+#define	APMU_CORE_FC		(1U << 12)
+#define	APMU_CPU_DIV_INPUTS	4
 #define	APMU_SDH0_CLK_RES_CTRL	0x054
 #define	APMU_SDH1_CLK_RES_CTRL	0x058
 #define	APMU_SDH2_CLK_RES_CTRL	0x0e0
@@ -883,6 +891,53 @@ k3_apbc(struct k3_ccu *sc, const char **ext)
 }
 
 static void
+k3_core_clocks(struct k3_ccu *sc)
+{
+	static const struct {
+		uint16_t reg;
+		const char *direct, *half;
+	} clusters[] = {
+		{ APMU_CPU_C0_CLK_CTRL, "k3_pll3_d1", "k3_pll3_d2" },
+		{ APMU_CPU_C1_CLK_CTRL, "k3_pll4_d1", "k3_pll4_d2" },
+		{ APMU_CPU_C2_CLK_CTRL, "k3_pll5_d1", "k3_pll5_d2" },
+		{ APMU_CPU_C3_CLK_CTRL, "k3_pll8_d1", "k3_pll8_d2" }
+	};
+	static const char *cci[] = {
+		"k3_245m", "k3_409m", "k3_614m", "k3_819m",
+		"k3_pll7_d3", "k3_pll2_d3", "k3_1228m", "k3_pll7_d2"
+	};
+	const char *cpu[] = {
+		"k3_819m", "k3_491m", "k3_614m", "k3_pll2_d3",
+		NULL, "k3_1228m", "k3_pll2_d2", NULL
+	};
+	char name[K3_CLOCK_NAME_SIZE];
+	struct k3_clk c;
+	u_int i;
+
+	c = (struct k3_clk){ .reg = APMU_CCI550_CLK_CTRL, .mux_mask = 7,
+	    .div_shift = 8, .div_width = 2, .fc = APMU_CORE_FC, .system = true };
+	k3_clock_register(sc, CLK_APMU_CCI550, "k3_cci550", cci, nitems(cci),
+	    c, 0);
+	/* Only inputs 0 through 3 pass through the cluster divider. */
+	c.div_shift = 3;
+	c.div_width = 3;
+	c.div_inputs = APMU_CPU_DIV_INPUTS;
+	for (i = 0; i < nitems(clusters); i++) {
+		c.reg = clusters[i].reg;
+		cpu[4] = clusters[i].half;
+		cpu[7] = clusters[i].direct;
+		/* C1 can share C0's direct PLL output. */
+		if (c.reg == APMU_CPU_C1_CLK_CTRL &&
+		    (SYSCON_READ_4(sc->syscon.syscon, c.reg) &
+		    APMU_CPU_C1_PLL3) != 0)
+			cpu[7] = clusters[0].direct;
+		snprintf(name, sizeof(name), "k3_cpu_c%u", i);
+		k3_clock_register(sc, CLK_APMU_CPU_C0_CORE + i, name, cpu,
+		    nitems(cpu), c, 0);
+	}
+}
+
+static void
 k3_apmu(struct k3_ccu *sc, const char *osc)
 {
 	static const uint16_t pcie[] = {
@@ -925,6 +980,7 @@ k3_apmu(struct k3_ccu *sc, const char *osc)
 	    .system = true };
 	k3_clock_register(sc, CLK_APMU_AXICLK, "k3_axi", axi, nitems(axi),
 	    c, 0);
+	k3_core_clocks(sc);
 	for (i = 0; i < nitems(pcie); i++) {
 		reg = pcie[i];
 		snprintf(name, sizeof(name), "k3_pcie%u_dbi", i);
