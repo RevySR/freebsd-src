@@ -3800,8 +3800,11 @@ out:
 		 * for the caching page or MODE SENSE isn't supported,
 		 * we set DA_Q_NO_SYNC_CACHE.
 		 */
-		mode_buf_len = sizeof(struct scsi_mode_header_6) +
-		    sizeof(struct scsi_mode_blk_desc) +
+		if (softc->minimum_cmd_size == sizeof(struct scsi_mode_sense_6))
+			mode_buf_len = sizeof(struct scsi_mode_header_6);
+		else
+			mode_buf_len = sizeof(struct scsi_mode_header_10);
+		mode_buf_len += sizeof(struct scsi_mode_blk_desc) +
 		    sizeof(struct scsi_caching_page);
 		mode_buf = malloc(mode_buf_len, M_SCSIDA, M_NOWAIT);
 		if (mode_buf == NULL) {
@@ -3809,7 +3812,7 @@ out:
 			/* da_free_periph??? */
 			break;
 		}
-		scsi_mode_sense(&start_ccb->csio,
+		scsi_mode_sense_len(&start_ccb->csio,
 		    /*retries*/4,
 		    dadone_probecache,
 		    MSG_SIMPLE_Q_TAG,
@@ -3818,6 +3821,7 @@ out:
 		    SMS_CACHE_PAGE,
 		    mode_buf,
 		    mode_buf_len,
+		    softc->minimum_cmd_size,
 		    SSD_FULL_SIZE,
 		    /*timeout*/60000);
 		start_ccb->ccb_h.ccb_bp = NULL;
@@ -5453,15 +5457,16 @@ dadone_probecache(struct cam_periph *periph, union ccb *done_ccb)
 	struct da_softc *softc;
 	struct ccb_scsiio *csio;
 	uint32_t  priority;
-	struct scsi_mode_header_6 *sense_hdr;
+	void *sense_hdr;
 	struct scsi_caching_page *cache_page;
+	u_int len;
 
 	CAM_DEBUG(periph->path, CAM_DEBUG_TRACE, ("dadone_probecache\n"));
 
 	softc = (struct da_softc *)periph->softc;
 	priority = done_ccb->ccb_h.pinfo.priority;
 	csio = &done_ccb->csio;
-	sense_hdr = (struct scsi_mode_header_6 *)csio->data_ptr;
+	sense_hdr = csio->data_ptr;
 
 	if ((csio->ccb_h.status & CAM_STATUS_MASK) == CAM_REQ_CMP) {
 		/*
@@ -5474,14 +5479,17 @@ dadone_probecache(struct cam_periph *periph, union ccb *done_ccb)
 		 * request a bigger buffer). The devices that have problems are
 		 * typically cheap USB thumb drives.
 		 */
-		cache_page = find_mode_page_len_6(sense_hdr,
-		    csio->dxfer_len - csio->resid, sizeof(*cache_page));
+		len = csio->dxfer_len - csio->resid;
+		if (csio->cdb_len == sizeof(struct scsi_mode_sense_10))
+			cache_page = find_mode_page_len_10(sense_hdr, len,
+			    sizeof(*cache_page));
+		else
+			cache_page = find_mode_page_len_6(sense_hdr, len,
+			    sizeof(*cache_page));
 		if (cache_page == NULL) {
 			if (bootverbose)
 				xpt_print(done_ccb->ccb_h.path,
-			    "CACHE PAGE TOO SHORT data len %d desc len %d\n",
-				    sense_hdr->data_length,
-				    sense_hdr->blk_desc_len);
+				    "CACHE PAGE TOO SHORT (%u bytes)\n", len);
 			goto bad;
 		}
 		if ((cache_page->page_code & ~SMS_PAGE_CTRL_MASK) !=
