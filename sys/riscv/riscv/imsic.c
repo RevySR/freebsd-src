@@ -676,23 +676,26 @@ imsic_free_msi(struct imsic_softc *sc, int cpu, int msi)
 }
 
 int
-imsic_alloc_aplic_msi(device_t dev, int cpu, int aplic_irq, int *msi)
+imsic_reserve_aplic_msi(device_t dev, int cpu, int aplic_irq,
+    struct imsic_vector *vector)
 {
 	struct imsic_softc *sc;
-	int error;
-	int m;
+	int error, m;
 
 	sc = device_get_softc(dev);
-
+	if (!CPU_ISSET(cpu, &sc->target_cpus))
+		return (EINVAL);
+#ifdef SMP
+	if (!smp_started && cpu != PCPU_GET(cpuid))
+		return (EBUSY);
+#endif
 	error = imsic_find_msi(dev, cpu, &m);
 	if (error != 0)
 		return (error);
 
-	if (msi != NULL)
-		*msi = m;
-
+	vector->cpu = cpu;
+	vector->id = m;
 	sc->pcpu_data[cpu].aplic_irq[m] = aplic_irq;
-	imsic_enable_irq(dev, cpu, m);
 
 	return (0);
 }
@@ -790,7 +793,6 @@ imsic_pic_eoi(device_t dev, struct intr_irqsrc *isrc)
 
 }
 
-#ifdef SMP
 struct imsic_move {
 	struct imsic_vector old;
 	struct imsic_vector target;
@@ -817,6 +819,20 @@ imsic_move_disable(void *arg)
 	intr_restore(s);
 }
 
+void
+imsic_release_aplic_msi(device_t dev, struct imsic_vector vector)
+{
+	struct imsic_move move = { .old = vector };
+	cpuset_t cpus;
+
+	/* Discard any pending edge after the APLIC source is inactive. */
+	fence();
+	CPU_SETOF(vector.cpu, &cpus);
+	smp_rendezvous_cpus(cpus, NULL, imsic_move_disable, NULL, &move);
+	imsic_free_msi(device_get_softc(dev), vector.cpu, vector.id);
+}
+
+#ifdef SMP
 static void
 imsic_move_enable(void *arg)
 {

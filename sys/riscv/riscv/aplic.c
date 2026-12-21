@@ -59,6 +59,7 @@ static pic_disable_intr_t	aplic_disable_intr;
 static pic_enable_intr_t	aplic_enable_intr;
 static pic_map_intr_t		aplic_map_intr;
 static pic_setup_intr_t		aplic_setup_intr;
+static pic_teardown_intr_t	aplic_teardown_intr;
 static pic_post_ithread_t	aplic_post_ithread;
 static pic_pre_ithread_t	aplic_pre_ithread;
 static pic_bind_intr_t		aplic_bind_intr;
@@ -66,7 +67,7 @@ static pic_bind_intr_t		aplic_bind_intr;
 struct aplic_irqsrc {
 	struct intr_irqsrc isrc;
 	u_int irq;
-	u_int msi;
+	struct imsic_vector vector;
 	u_int type;
 };
 
@@ -571,7 +572,7 @@ aplic_post_ithread(device_t dev, struct intr_irqsrc *isrc)
 
 	aplic_enable_intr(dev, isrc);
 
-	if (!src->msi)
+	if (!sc->has_imsic)
 		return;
 
 	/*
@@ -603,6 +604,7 @@ aplic_setup_intr(device_t dev, struct intr_irqsrc *isrc, struct resource *res,
 	struct aplic_irqsrc *src;
 	struct aplic_softc *sc;
 	uint32_t reg;
+	int error;
 
 	/* Additional handlers share the existing source and its affinity. */
 	if (isrc->isrc_handlers != 0)
@@ -636,6 +638,8 @@ aplic_setup_intr(device_t dev, struct intr_irqsrc *isrc, struct resource *res,
 		panic("unknown level");
 	};
 
+	/* INTRNG enables the source after the first successful setup. */
+	aplic_disable_intr(dev, isrc);
 	aplic_write(sc, APLIC_SRC_CFG(src->irq), reg);
 
 	/*
@@ -644,8 +648,30 @@ aplic_setup_intr(device_t dev, struct intr_irqsrc *isrc, struct resource *res,
 	 * are present, then bind_intr will be called again and
 	 * interrupts will rebind to those CPUs.
 	 */
-	aplic_bind_intr(dev, isrc);
+	error = aplic_bind_intr(dev, isrc);
+	if (error != 0)
+		aplic_write(sc, APLIC_SRC_CFG(src->irq), SRC_CFG_SM_INACTIVE);
+	return (error);
+}
 
+static int
+aplic_teardown_intr(device_t dev, struct intr_irqsrc *isrc,
+    struct resource *res, struct intr_map_data *data)
+{
+	struct aplic_softc *sc;
+	struct aplic_irqsrc *src;
+
+	if (isrc->isrc_handlers != 0)
+		return (0);
+
+	sc = device_get_softc(dev);
+	src = (struct aplic_irqsrc *)isrc;
+	aplic_write(sc, APLIC_SRC_CFG(src->irq), SRC_CFG_SM_INACTIVE);
+	if (src->vector.id != 0) {
+		imsic_release_aplic_msi(sc->parent, src->vector);
+		src->vector = (struct imsic_vector){ 0 };
+	}
+	CPU_ZERO(&isrc->isrc_cpu);
 	return (0);
 }
 
@@ -654,14 +680,13 @@ aplic_bind_intr(device_t dev, struct intr_irqsrc *isrc)
 {
 	struct aplic_softc *sc;
 	struct aplic_irqsrc *src;
+	struct imsic_vector target;
 	uint32_t cpu, hartid;
 	uint32_t reg;
+	int error;
 
 	sc = device_get_softc(dev);
 	src = (struct aplic_irqsrc *)isrc;
-
-	/* Disable the interrupt source */
-	aplic_write(sc, APLIC_CLRIENUM, src->irq);
 
 	if (CPU_EMPTY(&isrc->isrc_cpu)) {
 		cpu = aplic_irq_cpu = intr_irq_next_cpu(aplic_irq_cpu,
@@ -677,28 +702,31 @@ aplic_bind_intr(device_t dev, struct intr_irqsrc *isrc)
 		    cpu, hartid);
 
 	if (sc->has_imsic) {
-		if (imsic_alloc_aplic_msi(sc->parent, cpu, src->irq,
-		    &src->msi)) {
+		if (src->vector.id != 0 && src->vector.cpu == cpu)
+			return (0);
+		error = imsic_reserve_aplic_msi(sc->parent, cpu, src->irq,
+		    &target);
+		if (error != 0) {
 			device_printf(dev, "MSI allocation for irq %d failed\n",
 			    src->irq);
-			return (ENXIO);
+			return (error);
 		}
 
 		if (bootverbose)
 			device_printf(dev, "Setting up IRQ %d on CPU %d "
-			    "MSI ID %d\n", src->irq, cpu, src->msi);
+			    "MSI ID %d\n", src->irq, cpu, target.id);
 
 		reg = hartid << TARGET_HART_ID_S;
-		reg |= src->msi << TARGET_EIID_S;
+		reg |= target.id << TARGET_EIID_S;
 		aplic_write(sc, APLIC_TARGET(src->irq), reg);
+		imsic_activate_msi(sc->parent, src->vector, target);
+		src->vector = target;
 	} else {
 		reg = sc->hart_indices[cpu] << TARGET_HART_ID_S;
 		reg |= (APLIC_INTR_DEF_PRIO << TARGET_IPRIO_S) & TARGET_IPRIO_M;
 		aplic_write(sc, APLIC_TARGET(src->irq), reg);
 		aplic_write(sc, APLIC_IDC_IDELIVERY(sc, cpu), IDELIVERY_ENABLE);
 	}
-
-	aplic_enable_intr(dev, isrc);
 
 	return (0);
 }
@@ -714,6 +742,7 @@ static device_method_t aplic_methods[] = {
 	DEVMETHOD(pic_post_ithread,	aplic_post_ithread),
 	DEVMETHOD(pic_post_filter,	aplic_post_ithread),
 	DEVMETHOD(pic_setup_intr,	aplic_setup_intr),
+	DEVMETHOD(pic_teardown_intr,	aplic_teardown_intr),
 	DEVMETHOD(pic_bind_intr,	aplic_bind_intr),
 
 	DEVMETHOD_END
