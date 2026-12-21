@@ -511,27 +511,12 @@ parse_metadata(void)
 static void
 fdt_physmem_hardware_region_cb(const struct mem_region *mr, void *arg)
 {
-	bool *first = arg;
+	vm_paddr_t *lowest = arg;
 
+	if (mr->mr_size == 0)
+		return;
 	physmem_hardware_region(mr->mr_start, mr->mr_size);
-
-	if (*first) {
-		/*
-		 * XXX: Unconditionally exclude the lowest 2MB of physical
-		 * memory, as this area is assumed to contain the SBI firmware,
-		 * and this is not properly reserved in all cases (e.g. in
-		 * older firmware like BBL).
-		 *
-		 * This is a little fragile, but it is consistent with the
-		 * platforms we support so far.
-		 *
-		 * TODO: remove this when the all regular booting methods
-		 * properly report their reserved memory in the device tree.
-		 */
-		physmem_exclude_region(mr->mr_start, L2_SIZE,
-		    EXFLAG_NODUMP | EXFLAG_NOALLOC);
-		*first = false;
-	}
+	*lowest = MIN(*lowest, mr->mr_start);
 }
 
 static void
@@ -612,15 +597,23 @@ initriscv(struct riscv_bootparams *rvbp)
 	}
 #ifdef FDT
 	else {
+		vm_paddr_t lowest;
+
 		/* Exclude reserved memory specified by the device tree. */
 		fdt_foreach_reserved_mem(fdt_physmem_exclude_region_cb, NULL);
 
 		/* Grab physical memory regions information from device tree. */
-		first = true;
+		lowest = UINT64_MAX;
 		if (fdt_foreach_mem_region(fdt_physmem_hardware_region_cb,
-		    &first) != 0)
+		    &lowest) != 0 || lowest == UINT64_MAX)
 			panic("Cannot get physical memory regions");
 
+		/*
+		 * Older firmware such as BBL may omit its reservation.
+		 * Memory nodes and reg tuples need not be in address order.
+		 */
+		physmem_exclude_region(lowest, L2_SIZE,
+		    EXFLAG_NODUMP | EXFLAG_NOALLOC);
 	}
 #endif
 
