@@ -41,6 +41,7 @@
 #include <sys/malloc.h>
 #include <sys/module.h>
 #include <sys/mutex.h>
+#include <sys/sysctl.h>
 #include <geom/geom_disk.h>
 
 #ifdef FDT
@@ -84,8 +85,8 @@ struct mx25l_softc
 {
 	device_t	sc_dev;
 	device_t	sc_parent;
-	uint8_t		sc_manufacturer_id;
-	uint16_t	sc_device_id;
+	struct sysctl_ctx_list sc_sysctl_ctx;
+	char		sc_jedec_id[sizeof("ffffff")];
 	unsigned int	sc_erasesize;
 	struct mtx	sc_mtx;
 	struct disk	*sc_disk;
@@ -540,6 +541,14 @@ mx25l_attach(device_t dev)
 			return (err);
 	}
 
+	sysctl_ctx_init(&sc->sc_sysctl_ctx);
+	snprintf(sc->sc_jedec_id, sizeof(sc->sc_jedec_id), "%02x%04x",
+	    ident->manufacturer_id, ident->device_id);
+	SYSCTL_ADD_STRING(&sc->sc_sysctl_ctx,
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "jedec_id", CTLFLAG_RD, sc->sc_jedec_id, 0,
+	    "JEDEC manufacturer and device ID");
+
 	sc->sc_disk = disk_alloc();
 	sc->sc_disk->d_open = mx25l_open;
 	sc->sc_disk->d_close = mx25l_close;
@@ -598,6 +607,7 @@ mx25l_detach(device_t dev)
 	M25PXX_UNLOCK(sc);
 
 	if (err == 0 && sc->sc_taskstate == TSTATE_STOPPED) {
+		sysctl_ctx_free(&sc->sc_sysctl_ctx);
 		disk_destroy(sc->sc_disk);
 		bioq_flush(&sc->sc_bio_queue, NULL, ENXIO);
 		M25PXX_LOCK_DESTROY(sc);
