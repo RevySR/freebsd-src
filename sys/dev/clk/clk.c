@@ -858,7 +858,6 @@ clknode_set_parent_by_name(struct clknode *clknode, const char *name)
 	rv = CLKNODE_SET_MUX(clknode, idx);
 	if (rv != 0) {
 		clknode_adjust_parent(clknode, oldidx);
-		CLKNODE_UNLOCK(clknode);
 		return (rv);
 	}
 	rv = clknode_get_freq(clknode->parent, &freq);
