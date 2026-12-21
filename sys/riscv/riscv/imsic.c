@@ -661,6 +661,16 @@ imsic_find_msi(device_t dev, int cpu, int *msi)
 	return (0);
 }
 
+static void
+imsic_free_msi(struct imsic_softc *sc, int cpu, int msi)
+{
+
+	IMSIC_LOCK(sc, cpu);
+	sc->pcpu_data[cpu].irqs[msi] = NULL;
+	IMSIC_SET(msi, &sc->pcpu_data[cpu].allocated_msis);
+	IMSIC_UNLOCK(sc, cpu);
+}
+
 int
 imsic_alloc_aplic_msi(device_t dev, int cpu, int aplic_irq, int *msi)
 {
@@ -698,20 +708,20 @@ imsic_alloc_msi(device_t dev, int cpu, struct intr_irqsrc **isrc)
 	if (error != 0)
 		return (error);
 
-	irq = sc->pcpu_data[cpu].irqs[m];
-	if (irq == NULL)
-		irq = malloc(sizeof(struct imsic_irq), M_DEVBUF,
-		    M_ZERO | M_WAITOK);
+	irq = malloc(sizeof(*irq), M_DEVBUF, M_ZERO | M_WAITOK);
 	irq->msi = m;
 	irq->cpuid = cpu;
-	sc->pcpu_data[cpu].irqs[m] = irq;
 
 	name = device_get_nameunit(dev);
 	error = intr_isrc_register(&irq->isrc, sc->dev, INTR_ISRCF_PPI,
 	    "%s,%d", name, m);
-	if (error != 0)
+	if (error != 0) {
+		imsic_free_msi(sc, cpu, m);
+		free(irq, M_DEVBUF);
 		return (error);
+	}
 
+	sc->pcpu_data[cpu].irqs[m] = irq;
 	if (isrc != NULL)
 		*isrc = &irq->isrc;
 
@@ -739,13 +749,8 @@ imsic_release_msi(device_t dev, struct imsic_irq *src)
 		return;
 	}
 
+	imsic_free_msi(sc, cpu, m);
 	free(irq, M_DEVBUF);
-	sc->pcpu_data[cpu].irqs[m] = NULL;
-
-	/* The MSI bit m is now available on this cpu. */
-	IMSIC_LOCK(sc, cpu);
-	IMSIC_SET(m, &sc->pcpu_data[cpu].allocated_msis);
-	IMSIC_UNLOCK(sc, cpu);
 }
 
 static void
