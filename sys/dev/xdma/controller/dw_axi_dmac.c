@@ -117,6 +117,8 @@ struct dwaxi_channel {
 
 	struct xdma_sglist	direct;
 	struct xdma_sglist	*sg;
+	uint32_t		nseg;
+	uint32_t		cursor;
 	size_t			offset;
 	uint32_t		period;
 	uint32_t		periods;
@@ -246,6 +248,8 @@ dwaxi_start(struct dwaxi_channel *ch)
 {
 	struct dwaxi_softc *sc;
 	struct dwaxi_lli *lli;
+	const struct xdma_sglist *sg;
+	enum xdma_direction dir;
 	uint32_t cfg, *request;
 	u_int i;
 
@@ -255,15 +259,23 @@ dwaxi_start(struct dwaxi_channel *ch)
 
 	cfg = CFG_PRIORITY(ch->priority);
 	request = ch->xchan->xdma->data;
-	if (ch->sg->direction == XDMA_MEM_TO_DEV)
+	dir = ch->sg[ch->cursor].direction;
+	if (dir == XDMA_MEM_TO_DEV)
 		cfg |= CFG_MEM_TO_PER | CFG_DST_PER(*request);
-	else if (ch->sg->direction == XDMA_DEV_TO_MEM)
+	else if (dir == XDMA_DEV_TO_MEM)
 		cfg |= CFG_PER_TO_MEM | CFG_SRC_PER(*request);
 
 	for (i = 0; i < DW_NLLI; i++) {
 		lli = &ch->lli[i];
-		ch->offset += dwaxi_block(ch, lli, ch->sg, ch->offset);
-		if (ch->offset == ch->sg->len || i == DW_NLLI - 1) {
+		sg = &ch->sg[ch->cursor];
+		ch->offset += dwaxi_block(ch, lli, sg, ch->offset);
+		if (ch->offset == sg->len) {
+			ch->cursor++;
+			ch->offset = 0;
+		}
+		/* The direction and handshake are per channel, not per LLI. */
+		if (ch->cursor == ch->nseg || i == DW_NLLI - 1 ||
+		    ch->sg[ch->cursor].direction != dir) {
 			lli->ctl_hi |= htole32(CTL_LAST);
 			break;
 		}
@@ -339,6 +351,31 @@ dwaxi_pause(struct dwaxi_channel *ch)
 	return (ETIMEDOUT);
 }
 
+/*
+ * xDMA retires a request on its last mapped segment.  A segment may span
+ * several hardware blocks, but must only be returned once.
+ */
+static uint32_t
+dwaxi_sg_done(xdma_channel_t *xchan, struct xdma_sglist *sg,
+    uint32_t nseg, int error)
+{
+	struct xdma_transfer_status status;
+	uint32_t i, total;
+
+	status.error = error;
+	status.transferred = total = 0;
+	for (i = 0; i < nseg; i++) {
+		if (error == 0) {
+			status.transferred += sg[i].len;
+			total += sg[i].len;
+		}
+		xchan_seg_done(xchan, &status);
+		if (sg[i].last)
+			status.transferred = 0;
+	}
+	return (total);
+}
+
 static void
 dwaxi_complete(struct dwaxi_channel *ch, int error)
 {
@@ -347,12 +384,16 @@ dwaxi_complete(struct dwaxi_channel *ch, int error)
 	bus_addr_t *addr;
 
 	sg = ch->sg;
-	if (error == 0 && ch->offset < sg->len) {
+	if (error == 0 && ch->cursor < ch->nseg) {
 		dwaxi_start(ch);
 		return;
 	}
 	status.error = error;
-	status.transferred = error == 0 ? sg->len : 0;
+	if (sg != &ch->direct)
+		status.transferred = dwaxi_sg_done(ch->xchan, sg, ch->nseg,
+		    error);
+	else
+		status.transferred = error == 0 ? sg->len : 0;
 	if (error == 0 && ch->periods != 0) {
 		/* Advance the memory end only, wrapping at the last period. */
 		addr = sg->direction == XDMA_DEV_TO_MEM ?
@@ -362,7 +403,7 @@ dwaxi_complete(struct dwaxi_channel *ch, int error)
 			ch->period = 0;
 		} else
 			*addr += sg->len;
-		ch->offset = 0;
+		ch->cursor = 0;
 		dwaxi_start(ch);
 	} else
 		ch->sg = NULL;
@@ -438,6 +479,8 @@ dwaxi_channel_alloc(device_t dev, xdma_channel_t *xchan)
 			continue;
 		ch->xchan = xchan;
 		xchan->chan = ch;
+		if ((xchan->caps & (XCHAN_CAP_BOUNCE | XCHAN_CAP_IOMMU)) == 0)
+			xchan->caps |= XCHAN_CAP_BUSDMA;
 		mtx_unlock(&sc->lock);
 		return (0);
 	}
@@ -521,11 +564,80 @@ dwaxi_channel_request(device_t dev, xdma_channel_t *xchan,
 	}
 	ch->direct = sg;
 	ch->sg = &ch->direct;
+	ch->nseg = 1;
+	ch->cursor = 0;
 	ch->offset = 0;
 	ch->period = 0;
 	ch->periods = req->operation == XDMA_CYCLIC ? req->block_num : 0;
 	mtx_unlock(&sc->lock);
 	return (0);
+}
+
+static int
+dwaxi_channel_prep_sg(device_t dev, xdma_channel_t *xchan)
+{
+	struct dwaxi_channel *ch;
+	int error;
+
+	ch = xchan->chan;
+	mtx_lock(&ch->sc->lock);
+	error = ch->sg == NULL ? 0 : EBUSY;
+	mtx_unlock(&ch->sc->lock);
+	return (error);
+}
+
+static int
+dwaxi_channel_capacity(device_t dev, xdma_channel_t *xchan, uint32_t *capacity)
+{
+	struct dwaxi_channel *ch;
+
+	ch = xchan->chan;
+	mtx_lock(&ch->sc->lock);
+	/* Keep xDMA from reusing its list until the entire batch is done. */
+	*capacity = ch->sg == NULL ? XDMA_SGLIST_MAXLEN : 0;
+	mtx_unlock(&ch->sc->lock);
+	return (0);
+}
+
+static int
+dwaxi_channel_submit_sg(device_t dev, xdma_channel_t *xchan,
+    struct xdma_sglist *sg, uint32_t nseg)
+{
+	struct dwaxi_channel *ch;
+	uint32_t i, total;
+	int error;
+
+	ch = xchan->chan;
+	if (nseg == 0 || nseg > XDMA_SGLIST_MAXLEN)
+		return (EINVAL);
+	total = 0;
+	for (i = 0; i < nseg; i++) {
+		error = dwaxi_validate(ch, &sg[i]);
+		if (error != 0)
+			goto fail;
+		if (sg[i].len > UINT32_MAX - total) {
+			error = EOVERFLOW;
+			goto fail;
+		}
+		total += sg[i].len;
+	}
+	mtx_lock(&ch->sc->lock);
+	if (ch->sg != NULL) {
+		mtx_unlock(&ch->sc->lock);
+		return (EBUSY);
+	}
+	ch->sg = sg;
+	ch->nseg = nseg;
+	ch->cursor = 0;
+	ch->offset = 0;
+	ch->periods = 0;
+	dwaxi_start(ch);
+	mtx_unlock(&ch->sc->lock);
+	return (0);
+fail:
+	/* The framework has already put these requests on its active queue. */
+	dwaxi_sg_done(xchan, sg, nseg, error);
+	return (error);
 }
 
 static int
@@ -555,8 +667,12 @@ dwaxi_channel_control(device_t dev, xdma_channel_t *xchan, int cmd)
 		break;
 	case XDMA_CMD_TERMINATE:
 		error = dwaxi_stop(ch);
-		if (error == 0)
+		if (error == 0 && ch->sg != NULL) {
+			if (ch->sg != &ch->direct)
+				dwaxi_sg_done(xchan, ch->sg, ch->nseg,
+				    ECANCELED);
 			ch->sg = NULL;
+		}
 		break;
 	default:
 		error = EINVAL;
@@ -816,6 +932,9 @@ static device_method_t dwaxi_methods[] = {
 	DEVMETHOD(xdma_channel_alloc,		dwaxi_channel_alloc),
 	DEVMETHOD(xdma_channel_free,		dwaxi_channel_free),
 	DEVMETHOD(xdma_channel_request,		dwaxi_channel_request),
+	DEVMETHOD(xdma_channel_prep_sg,		dwaxi_channel_prep_sg),
+	DEVMETHOD(xdma_channel_capacity,	dwaxi_channel_capacity),
+	DEVMETHOD(xdma_channel_submit_sg,	dwaxi_channel_submit_sg),
 	DEVMETHOD(xdma_channel_control,		dwaxi_channel_control),
 	DEVMETHOD_END
 };
