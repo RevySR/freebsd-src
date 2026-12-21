@@ -14,8 +14,6 @@
 #include <linux/errno.h>
 #include <linux/list.h>
 
-#include <linux/kernel.h> /* For pr_debug() */
-
 enum kmsg_dump_reason {
 	KMSG_DUMP_UNDEF,
 	KMSG_DUMP_PANIC,
@@ -36,7 +34,11 @@ struct kmsg_dump_detail {
 };
 
 struct kmsg_dumper {
-	struct list_head list;
+	/* Keep the private list storage and the layout of embedded dumpers. */
+	union {
+		struct list_head list;
+		struct eventhandler_entry *tag;
+	};
 #if defined(LINUXKPI_VERSION) && LINUXKPI_VERSION < 61200
 	void (*dump)(struct kmsg_dumper *dumper, enum kmsg_dump_reason reason);
 #else
@@ -46,57 +48,57 @@ struct kmsg_dumper {
 	bool registered;
 };
 
+void kmsg_dump_desc(enum kmsg_dump_reason, const char *);
+const char *kmsg_dump_reason_str(enum kmsg_dump_reason);
+
 static inline void
 kmsg_dump(enum kmsg_dump_reason reason)
 {
-	pr_debug("TODO");
+
+	kmsg_dump_desc(reason, NULL);
 }
 
-static inline bool
-kmsg_dump_get_line(struct kmsg_dump_iter *iter, bool syslog,
-    const char *line, size_t size, size_t *len)
-{
-	pr_debug("TODO");
+typedef void (*lkpi_kmsg_handler_t)(void *, enum kmsg_dump_reason,
+    const char *);
 
-	return (false);
-}
+int lkpi_kmsg_dump_register(struct kmsg_dumper *, lkpi_kmsg_handler_t);
+int kmsg_dump_unregister(struct kmsg_dumper *);
 
-static inline bool
-kmsg_dump_get_buffer(struct kmsg_dump_iter *iter, bool syslog,
-    char *buf, size_t size, size_t *len)
-{
-	pr_debug("TODO");
-
-	return (false);
-}
-
+/* Compile the callback adapter with the consumer's LinuxKPI version. */
 static inline void
-kmsg_dump_rewind(struct kmsg_dump_iter *iter)
+lkpi_kmsg_dispatch(void *arg, enum kmsg_dump_reason reason, const char *desc)
 {
-	pr_debug("TODO");
+	struct kmsg_dumper *dumper = arg;
+	enum kmsg_dump_reason limit;
+#if !defined(LINUXKPI_VERSION) || LINUXKPI_VERSION >= 61200
+	struct kmsg_dump_detail detail = { reason, desc };
+#endif
+
+	limit = dumper->max_reason;
+	if (limit == KMSG_DUMP_UNDEF)
+		limit = KMSG_DUMP_OOPS;
+	if (reason > limit)
+		return;
+#if defined(LINUXKPI_VERSION) && LINUXKPI_VERSION < 61200
+	dumper->dump(dumper, reason);
+#else
+	dumper->dump(dumper, &detail);
+#endif
 }
 
 static inline int
 kmsg_dump_register(struct kmsg_dumper *dumper)
 {
-	pr_debug("TODO");
 
-	return (-EINVAL);
+	if (dumper == NULL || dumper->dump == NULL)
+		return (-EINVAL);
+	return (lkpi_kmsg_dump_register(dumper, lkpi_kmsg_dispatch));
 }
 
-static inline int
-kmsg_dump_unregister(struct kmsg_dumper *dumper)
-{
-	pr_debug("TODO");
+void kmsg_dump_rewind(struct kmsg_dump_iter *);
+bool kmsg_dump_get_line(struct kmsg_dump_iter *, bool, char *, size_t,
+    size_t *);
+bool kmsg_dump_get_buffer(struct kmsg_dump_iter *, bool, char *, size_t,
+    size_t *);
 
-	return (-EINVAL);
-}
-
-static inline const char *
-kmsg_dump_reason_str(enum kmsg_dump_reason reason)
-{
-	pr_debug("TODO");
-
-	return ("Unknown");
-}
 #endif
