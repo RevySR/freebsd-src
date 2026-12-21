@@ -23,11 +23,7 @@ struct font_desc {
 	int pref;
 };
 
-static inline const struct font_desc *
-get_default_font(int xres, int yres, unsigned long *font_w,
-    unsigned long *font_h)
-{
-	return (NULL);
-}
+const struct font_desc *get_default_font(int, int, unsigned long *,
+    unsigned long *);
 
 #endif

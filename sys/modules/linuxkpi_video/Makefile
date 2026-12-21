@@ -2,10 +2,12 @@
 
 KMOD=	linuxkpi_video
 SRCS=	linux_hdmi.c \
+	linux_font.c \
 	linux_aperture.c \
 	linux_cmdline.c \
 	linuxkpi_videokmod.c
 
+SRCS+=	opt_syscons.h opt_splash.h
 SRCS+=	${LINUXKPI_GENSRCS}
 
 CFLAGS+=		${LINUXKPI_INCLUDES}
