@@ -28,6 +28,8 @@
 
 #include <bsd_kernel.h>
 
+#include <sys/_bitset.h>
+#include <sys/bitset.h>
 #include <sys/gpio.h>
 
 #define	USB_DEBUG_VAR usb_debug

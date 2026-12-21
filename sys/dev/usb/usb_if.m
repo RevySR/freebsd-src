@@ -63,3 +63,17 @@ METHOD int handle_request {
 METHOD int take_controller {
 	device_t dev;
 };
+
+CODE {
+	static void
+	usb_default_roothub_disconnect(device_t dev, uint8_t portno)
+	{
+	}
+};
+
+# Notify the host controller of a disconnect on a root hub port.
+# Port numbers start at one.  The USB bus mutex is not held.
+METHOD void roothub_disconnect {
+	device_t dev;
+	uint8_t portno;
+} DEFAULT usb_default_roothub_disconnect;

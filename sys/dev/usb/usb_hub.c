@@ -58,6 +58,7 @@
 #include <dev/usb/usb.h>
 #include <dev/usb/usbdi.h>
 #include <dev/usb/usbdi_util.h>
+#include "usb_if.h"
 
 #define	USB_DEBUG_VAR uhub_debug
 
@@ -630,6 +631,7 @@ done:
 static usb_error_t
 uhub_read_port_status(struct uhub_softc *sc, uint8_t portno)
 {
+	struct usb_device *udev = sc->sc_udev;
 	struct usb_port_status ps;
 	usb_error_t err;
 
@@ -640,13 +642,21 @@ uhub_read_port_status(struct uhub_softc *sc, uint8_t portno)
 		return (USB_ERR_TIMEOUT);
 	}
 
-	err = usbd_req_get_port_status(
-	    sc->sc_udev, NULL, &ps, portno);
+	err = usbd_req_get_port_status(udev, NULL, &ps, portno);
 
 	if (err == 0) {
 		sc->sc_st.port_status = UGETW(ps.wPortStatus);
 		sc->sc_st.port_change = UGETW(ps.wPortChange);
 		sc->sc_usb_port_errors = 0;
+		/*
+		 * Report hardware changes before the initial scan synthesizes
+		 * a connection change for every port.
+		 */
+		if (udev->parent_hub == NULL && udev->bus->parent != NULL &&
+		    (sc->sc_st.port_change & UPS_C_CONNECT_STATUS) != 0 &&
+		    (sc->sc_st.port_status & (UPS_CURRENT_CONNECT_STATUS |
+		    UPS_PORT_MODE_DEVICE)) == 0)
+			USB_ROOTHUB_DISCONNECT(udev->bus->parent, portno);
 	} else {
 		sc->sc_st.port_status = 0;
 		sc->sc_st.port_change = 0;

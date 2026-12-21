@@ -165,6 +165,8 @@ SYSINIT_ENTRY(uniq##_entry, "sysuninit", (subs),	\
   (((usb_handle_request_t *)(device_get_method(dev, "usb_handle_request")))(dev,## __VA_ARGS__))
 #define	USB_TAKE_CONTROLLER(dev, ...) \
   (((usb_take_controller_t *)(device_get_method(dev, "usb_take_controller")))(dev,## __VA_ARGS__))
+#define	USB_ROOTHUB_DISCONNECT(dev, portno) \
+  (((usb_roothub_disconnect_t *)device_get_method(dev, "usb_roothub_disconnect"))(dev, portno))
 #define	GPIO_PIN_SET(dev, ...) \
   (((gpio_pin_set_t *)(device_get_method(dev, "gpio_pin_set")))(dev,## __VA_ARGS__))
 #define	GPIO_PIN_SETFLAGS(dev, ...) \
@@ -570,6 +572,7 @@ char   *usb_strdup(const char *str);
 
 typedef int usb_handle_request_t (device_t dev, const void *req, void **pptr, uint16_t *plen, uint16_t offset, uint8_t *pstate);
 typedef int usb_take_controller_t (device_t dev);
+typedef void usb_roothub_disconnect_t (device_t dev, uint8_t portno);
 
 void	usb_idle(void);
 void	usb_init(void);
