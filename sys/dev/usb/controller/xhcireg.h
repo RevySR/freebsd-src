@@ -206,6 +206,11 @@
 #define	XHCI_XECP_OS_SEM	0x0003
 
 /* Support protocol */
+#define	XHCI_XECP_USB2		2
+#define	XHCI_XECP_USB3		3
+#define	XHCI_XECP_PORTS		0x08
+#define	XHCI_XECP_PORT_OFFSET(x) ((x) & 0xff)
+#define	XHCI_XECP_PORT_COUNT(x)	(((x) >> 8) & 0xff)
 #define XHCI_XECP_PSIC_GET(x)   (((x) >> 28) & 0x0F)
 #define XHCI_XECP_PSI_RSVD	0x00003E00
 #define XHCI_XECP_PSI_LP	0x0000C000

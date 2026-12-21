@@ -495,6 +495,43 @@ xhci_reset_controller(struct xhci_softc *sc)
 	return (0);
 }
 
+/*
+ * A disconnected port has no usable speed ID.  Return its major revision
+ * from the Supported Protocol capability, or zero if the port is unknown.
+ */
+uint8_t
+xhci_port_protocol(struct xhci_softc *sc, uint8_t port)
+{
+	bus_size_t off, size;
+	uint32_t cap, ports;
+	u_int first, count;
+
+	if (port == 0 || port > sc->sc_noport ||
+	    sc->sc_capa_off >= sc->sc_io_size)
+		return (0);
+	size = sc->sc_io_size - sc->sc_capa_off;
+	if (size < XHCI_HCCPARAMS1 + sizeof(cap))
+		return (0);
+	cap = XREAD4(sc, capa, XHCI_HCCPARAMS1);
+	off = XHCI_HCS0_XECP(cap) * sizeof(cap);
+	while (off != 0 && off <= size - sizeof(cap)) {
+		cap = XREAD4(sc, capa, off);
+		if (XHCI_XECP_ID(cap) == XHCI_ID_PROTOCOLS) {
+			if (size - off < XHCI_XECP_PORTS + sizeof(ports))
+				break;
+			ports = XREAD4(sc, capa, off + XHCI_XECP_PORTS);
+			first = XHCI_XECP_PORT_OFFSET(ports);
+			count = XHCI_XECP_PORT_COUNT(ports);
+			if (first != 0 && port >= first && port < first + count)
+				return (XHCI_XECP_MAJOR(cap));
+		}
+		if (XHCI_XECP_NEXT(cap) == 0)
+			break;
+		off += XHCI_XECP_NEXT(cap) * sizeof(cap);
+	}
+	return (0);
+}
+
 static bool
 xhci_parse_protocol(struct xhci_softc *sc, uint32_t eecp, uint32_t eec)
 {
@@ -506,7 +543,7 @@ xhci_parse_protocol(struct xhci_softc *sc, uint32_t eecp, uint32_t eec)
 	uint8_t i;
 
 	minor = XHCI_XECP_MINOR(eec);
-	psic = XHCI_XECP_PSIC_GET(XREAD4(sc, capa, eecp + 0x08));
+	psic = XHCI_XECP_PSIC_GET(XREAD4(sc, capa, eecp + XHCI_XECP_PORTS));
 	psiv = XHCI_PSIV_BIT(XHCI_PS_SPEED_SS);
 	rev = USB_REV_3_0;
 
@@ -762,7 +799,7 @@ xhci_get_xecp(struct xhci_softc *sc)
 				break;
 			case XHCI_ID_PROTOCOLS:
 				printf("PROTO");
-				if (XHCI_XECP_MAJOR(eec) == 0x03 &&
+				if (XHCI_XECP_MAJOR(eec) == XHCI_XECP_USB3 &&
 				    !xhci_parse_protocol(sc, eecp, eec))
 					default_psi = false;
 				break;

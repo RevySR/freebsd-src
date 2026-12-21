@@ -610,6 +610,7 @@ struct xhci_softc {
 /* prototypes */
 
 uint8_t 	xhci_use_polling(void);
+uint8_t	xhci_port_protocol(struct xhci_softc *, uint8_t);
 usb_error_t xhci_halt_controller(struct xhci_softc *);
 usb_error_t xhci_reset_controller(struct xhci_softc *);
 usb_error_t xhci_init(struct xhci_softc *, device_t, uint8_t);
