@@ -530,33 +530,21 @@ fdt_foreach_memreserve(const void *fdt, fdt_mem_region_cb cb, void *arg)
 	return (0);
 }
 
-int
-fdt_foreach_mem_region(fdt_mem_region_cb cb, void *arg)
+static int
+fdt_mem_node_regions(phandle_t memory, int addr_cells, int size_cells,
+    fdt_mem_region_cb cb, void *arg)
 {
 	struct mem_region mr;
 	pcell_t reg[FDT_REG_CELLS * FDT_MEM_REGIONS];
 	pcell_t *regp;
-	phandle_t memory;
-	int addr_cells, size_cells;
 	int i, reg_len, rv, tuple_size, tuples;
-
-	memory = OF_finddevice("/memory");
-	if (memory == -1)
-		return (ENXIO);
-
-	if ((rv = fdt_addrsize_cells(OF_parent(memory), &addr_cells,
-	    &size_cells)) != 0)
-		return (rv);
-
-	if (addr_cells > 2)
-		return (ERANGE);
 
 	tuple_size = sizeof(pcell_t) * (addr_cells + size_cells);
 	reg_len = OF_getproplen(memory, "reg");
-	if (reg_len <= 0 || reg_len > sizeof(reg))
+	if (reg_len <= 0 || reg_len > sizeof(reg) || reg_len % tuple_size != 0)
 		return (ERANGE);
 
-	if (OF_getprop(memory, "reg", reg, reg_len) <= 0)
+	if (OF_getprop(memory, "reg", reg, reg_len) != reg_len)
 		return (ENXIO);
 
 	tuples = reg_len / tuple_size;
@@ -576,6 +564,44 @@ fdt_foreach_mem_region(fdt_mem_region_cb cb, void *arg)
 	}
 
 	return (0);
+}
+
+int
+fdt_foreach_mem_region(fdt_mem_region_cb cb, void *arg)
+{
+	char type[sizeof("memory")];
+	phandle_t legacy, node, root;
+	int addr_cells, len, rv, size_cells;
+	bool found;
+
+	root = OF_finddevice("/");
+	if (root == -1)
+		return (ENXIO);
+	rv = fdt_addrsize_cells(root, &addr_cells, &size_cells);
+	if (rv != 0)
+		return (rv);
+	if (addr_cells < 1 || addr_cells > 2 || size_cells < 1)
+		return (ERANGE);
+
+	/* Older trees may omit device_type on /memory. */
+	legacy = OF_finddevice("/memory");
+	found = false;
+	for (node = OF_child(root); node > 0; node = OF_peer(node)) {
+		len = OF_getprop(node, "device_type", type, sizeof(type));
+		if (len < 0) {
+			if (node != legacy)
+				continue;
+		} else if (len != sizeof(type) ||
+		    memcmp(type, "memory", sizeof(type)) != 0)
+			continue;
+		if (!ofw_bus_node_status_okay(node))
+			continue;
+		rv = fdt_mem_node_regions(node, addr_cells, size_cells, cb, arg);
+		if (rv != 0)
+			return (rv);
+		found = true;
+	}
+	return (found ? 0 : ENXIO);
 }
 
 int
