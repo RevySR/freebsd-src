@@ -1094,10 +1094,11 @@ xpt_announce_periph_sbuf(struct cam_periph *periph, struct sbuf *sb,
 		sbuf_printf(sb, "Unknown protocol device %d\n",
 		    path->device->protocol);
 	if (path->device->serial_num_len > 0) {
-		/* Don't wrap the screen  - print only the first 60 chars */
-		sbuf_printf(sb, "%s%d: Serial Number %.60s\n",
-		    periph->periph_name, periph->unit_number,
-		    path->device->serial_num);
+		sbuf_printf(sb, "%s%d: Serial Number ",
+		    periph->periph_name, periph->unit_number);
+		cam_serial_sbuf(sb, path->device->serial_num,
+		    path->device->serial_num_len, CAM_SERIAL_DISPLAY_LEN);
+		sbuf_putc(sb, '\n');
 	}
 	/* Announce transport details. */
 	path->bus->xport->ops->announce_sbuf(periph, sb);
@@ -1168,8 +1169,11 @@ xpt_denounce_periph_sbuf(struct cam_periph *periph, struct sbuf *sb)
 	else
 		sbuf_printf(sb, "Unknown protocol device %d",
 		    path->device->protocol);
-	if (path->device->serial_num_len > 0)
-		sbuf_printf(sb, " s/n %.60s", path->device->serial_num);
+	if (path->device->serial_num_len > 0) {
+		sbuf_cat(sb, " s/n ");
+		cam_serial_sbuf(sb, path->device->serial_num,
+		    path->device->serial_num_len, CAM_SERIAL_DISPLAY_LEN);
+	}
 	sbuf_cat(sb, " detached\n");
 }
 
@@ -1212,6 +1216,21 @@ xpt_getattr(char *buf, size_t len, const char *attr, struct cam_path *path)
 	if (cdai.provsiz == 0)
 		goto out;
 	switch(cdai.buftype) {
+	case CDAI_TYPE_SERIAL_NUM: {
+		uint8_t serial[UINT8_MAX];	/* cam_ed.serial_num_len */
+		struct sbuf sb;
+
+		if (cdai.provsiz > sizeof(serial) || cdai.provsiz >= len) {
+			ret = EFAULT;
+			break;
+		}
+		memcpy(serial, buf, cdai.provsiz);
+		sbuf_new(&sb, buf, len, SBUF_FIXEDLEN);
+		cam_serial_sbuf(&sb, serial, cdai.provsiz, SIZE_MAX);
+		ret = sbuf_finish(&sb) == 0 ? 0 : EFAULT;
+		sbuf_delete(&sb);
+		break;
+	}
 	case CDAI_TYPE_SCSI_DEVID:
 		did = (struct scsi_vpd_device_id *)cdai.buf;
 		if (strcmp(attr, "GEOM::lunid") == 0) {

@@ -367,6 +367,9 @@ typedef enum {
 	CAM_STRVIS_FLAG_NONASCII_ESC	= 0x03
 } cam_strvis_flags;
 
+/* Leave room for the device name and prefix on an 80-column console. */
+#define	CAM_SERIAL_DISPLAY_LEN	60
+
 struct cam_status_entry
 {
 	cam_status  status_code;
@@ -412,6 +415,8 @@ void	cam_strvis_flag(uint8_t *dst, const uint8_t *src, int srclen,
 			int dstlen, uint32_t flags);
 void	cam_strvis_sbuf(struct sbuf *sb, const uint8_t *src, int srclen,
 			uint32_t flags);
+void	cam_serial_sbuf(struct sbuf *sb, const uint8_t *serial, size_t len,
+			size_t maxlen);
 
 int	cam_strmatch(const uint8_t *str, const uint8_t *pattern, int str_len);
 const struct cam_status_entry*

@@ -2253,7 +2253,8 @@ cam_periph_devctl_sb_init(struct sbuf *sb, struct cam_periph *periph)
 		if (cgd->ccb_h.status == CAM_REQ_CMP &&
 		    cgd->serial_num_len > 0) {
 			sbuf_cat(sb, "serial=\"");
-			sbuf_bcat(sb, cgd->serial_num, cgd->serial_num_len);
+			cam_serial_sbuf(sb, cgd->serial_num,
+			    cgd->serial_num_len, SIZE_MAX);
 			sbuf_cat(sb, "\" ");
 		} else {
 			sbuf_cat(sb, "path=\"");

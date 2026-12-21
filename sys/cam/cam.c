@@ -194,6 +194,32 @@ cam_strvis_sbuf(struct sbuf *sb, const uint8_t *src, int srclen,
 }
 
 /*
+ * Some devices return binary serial numbers with embedded NULs.  Keep the
+ * bytes used for device matching intact and encode them only for display.
+ * A printable serial number may have trailing NUL padding.
+ */
+void
+cam_serial_sbuf(struct sbuf *sb, const uint8_t *serial, size_t len,
+    size_t maxlen)
+{
+	size_t i, end;
+
+	end = len;
+	while (end > 0 && serial[end - 1] == '\0')
+		end--;
+	for (i = 0; i < end; i++) {
+		if (serial[i] < ' ' || serial[i] > '~')
+			break;
+	}
+	if (i == end) {
+		sbuf_bcat(sb, serial, MIN(end, maxlen));
+		return;
+	}
+	for (i = 0; i < len && i < maxlen / 2; i++)
+		sbuf_printf(sb, "%02x", serial[i]);
+}
+
+/*
  * Compare string with pattern, returning 0 on match.
  * Short pattern matches trailing blanks in name,
  * Shell globbing rules apply: * matches 0 or more characters,
