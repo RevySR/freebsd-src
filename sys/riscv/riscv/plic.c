@@ -37,7 +37,9 @@
 #include <sys/bus.h>
 #include <sys/kernel.h>
 #include <sys/ktr.h>
+#include <sys/lock.h>
 #include <sys/module.h>
+#include <sys/mutex.h>
 #include <sys/proc.h>
 #include <sys/rman.h>
 #include <sys/smp.h>
@@ -62,6 +64,7 @@
 #define	PLIC_ENABLE_STRIDE	0x80U
 #define	PLIC_ENABLE_BITS	(sizeof(uint32_t) * NBBY)
 #define	PLIC_ENABLE_WORD(irq)	((irq) / PLIC_ENABLE_BITS)
+#define	PLIC_ENABLE_WORDS	howmany(PLIC_MAX_IRQS, PLIC_ENABLE_BITS)
 
 #define	PLIC_CONTEXT_BASE	0x200000U
 #define	PLIC_CONTEXT_STRIDE	0x1000U
@@ -89,6 +92,7 @@ struct plic_irqsrc {
 	struct intr_irqsrc	isrc;
 	u_int			irq;
 	u_int			trigtype;
+	int			target;
 	plic_ack_t		*ack;
 	void			*ack_arg;
 };
@@ -105,6 +109,7 @@ struct plic_softc {
 	void			*ih;
 	struct plic_irqsrc	isrcs[PLIC_MAX_IRQS];
 	struct plic_context	contexts[MAXCPU];
+	struct mtx		enable_lock[PLIC_ENABLE_WORDS];
 	int			ndev;
 };
 
@@ -210,6 +215,24 @@ plic_unclaim_msi(u_int count, struct intr_irqsrc **isrcs)
 	}
 }
 
+/*
+ * A PLIC ignores a completion from a context where the source is
+ * disabled.  The interrupt framework updates isrc_cpu before calling
+ * plic_bind_intr(), so use the target programmed into the hardware.
+ */
+static void
+plic_complete(struct plic_softc *sc, struct plic_irqsrc *src)
+{
+	struct mtx *lock;
+
+	lock = &sc->enable_lock[PLIC_ENABLE_WORD(src->irq)];
+	mtx_lock_spin(lock);
+	MPASS(src->target != NOCPU);
+	WR4(sc, PLIC_CLAIM(sc, src->target), src->irq);
+	fence();
+	mtx_unlock_spin(lock);
+}
+
 static inline void
 plic_irq_dispatch(struct plic_softc *sc, u_int irq,
     struct trapframe *tf)
@@ -224,7 +247,7 @@ plic_irq_dispatch(struct plic_softc *sc, u_int irq,
 	 */
 	if (src->ack != NULL) {
 		src->ack(src->ack_arg, irq);
-		WR4(sc, PLIC_CLAIM(sc, PCPU_GET(cpuid)), irq);
+		plic_complete(sc, src);
 	}
 	if (intr_isrc_dispatch(&src->isrc, tf) != 0)
 		device_printf(sc->dev, "Stray irq %u detected\n", irq);
@@ -402,6 +425,7 @@ plic_attach(device_t dev)
 	name = device_get_nameunit(sc->dev);
 	for (irq = 1; irq <= sc->ndev; irq++) {
 		isrcs[irq].irq = irq;
+		isrcs[irq].target = NOCPU;
 		error = intr_isrc_register(&isrcs[irq].isrc, sc->dev,
 		    0, "%s,%u", name, irq);
 		if (error != 0)
@@ -500,6 +524,8 @@ plic_attach(device_t dev)
 	CPU_FOREACH(cpu)
 		WR4(sc, PLIC_THRESHOLD(sc, cpu), 0);
 
+	for (i = 0; i < nitems(sc->enable_lock); i++)
+		mtx_init(&sc->enable_lock[i], "PLIC enable", NULL, MTX_SPIN);
 	xref = OF_xref_from_node(node);
 	pic = intr_pic_register(sc->dev, xref);
 	if (pic == NULL)
@@ -524,16 +550,13 @@ plic_post_ithread(device_t dev, struct intr_irqsrc *isrc)
 {
 	struct plic_softc *sc;
 	struct plic_irqsrc *src;
-	uint32_t cpu;
 
 	sc = device_get_softc(dev);
 	src = (struct plic_irqsrc *)isrc;
 
-	cpu = CPU_FFS(&isrc->isrc_cpu) - 1;
-
 	/* MSI sources were completed before dispatch. */
 	if (src->ack == NULL)
-		WR4(sc, PLIC_CLAIM(sc, cpu), src->irq);
+		plic_complete(sc, src);
 	plic_enable_intr(dev, isrc);
 }
 
@@ -547,24 +570,30 @@ plic_setup_intr(device_t dev, struct intr_irqsrc *isrc,
 	return (0);
 }
 
+static void
+plic_set_enabled(struct plic_softc *sc, u_int irq, u_int cpu, bool enable)
+{
+	bus_size_t off;
+	uint32_t mask, old, val;
+
+	off = PLIC_ENABLE(sc, irq, cpu);
+	mask = 1U << (irq % PLIC_ENABLE_BITS);
+	old = RD4(sc, off);
+	val = enable ? old | mask : old & ~mask;
+	if (val != old)
+		WR4(sc, off, val);
+}
+
 static int
 plic_bind_intr(device_t dev, struct intr_irqsrc *isrc)
 {
 	struct plic_softc *sc;
 	struct plic_irqsrc *src;
-	uint32_t mask, reg;
-	u_int cpu;
+	struct mtx *lock;
+	u_int cpu, i;
 
 	sc = device_get_softc(dev);
 	src = (struct plic_irqsrc *)isrc;
-	mask = 1U << (src->irq % PLIC_ENABLE_BITS);
-
-	/* Disable the interrupt source on all CPUs. */
-	CPU_FOREACH(cpu) {
-		reg = RD4(sc, PLIC_ENABLE(sc, src->irq, cpu));
-		reg &= ~mask;
-		WR4(sc, PLIC_ENABLE(sc, src->irq, cpu), reg);
-	}
 
 	if (CPU_EMPTY(&isrc->isrc_cpu)) {
 		cpu = plic_irq_cpu = intr_irq_next_cpu(plic_irq_cpu, &all_cpus);
@@ -577,10 +606,22 @@ plic_bind_intr(device_t dev, struct intr_irqsrc *isrc)
 		cpu = CPU_FFS(&isrc->isrc_cpu) - 1;
 	}
 
-	/* Enable the interrupt on the selected CPU only. */
-	reg = RD4(sc, PLIC_ENABLE(sc, src->irq, cpu));
-	reg |= mask;
-	WR4(sc, PLIC_ENABLE(sc, src->irq, cpu), reg);
+	lock = &sc->enable_lock[PLIC_ENABLE_WORD(src->irq)];
+	mtx_lock_spin(lock);
+	if (src->target != cpu) {
+		if (src->target == NOCPU) {
+			/* Clear routes left by firmware on the first bind. */
+			CPU_FOREACH(i) {
+				if (i != cpu)
+					plic_set_enabled(sc, src->irq, i, false);
+			}
+		} else
+			plic_set_enabled(sc, src->irq, src->target, false);
+		plic_set_enabled(sc, src->irq, cpu, true);
+		fence();
+		src->target = cpu;
+	}
+	mtx_unlock_spin(lock);
 
 	return (0);
 }
