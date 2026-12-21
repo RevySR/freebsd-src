@@ -28,6 +28,7 @@
 #include <sys/mutex.h>
 #include <sys/power.h>
 #include <sys/rman.h>
+#include <sys/sysctl.h>
 #include <sys/taskqueue.h>
 
 #include <machine/bus.h>
@@ -319,6 +320,7 @@ struct ufshci_device {
 struct ufshci_controller {
 	device_t dev;
 	struct cdev *cdev;
+	struct sysctl_ctx_list sysctl_ctx;
 
 	uint32_t quirks;
 #define UFSHCI_QUIRK_IGNORE_UIC_POWER_MODE \

@@ -194,7 +194,7 @@ ufshci_sysctl_initialize_ctrlr(struct ufshci_controller *ctrlr)
 	char queue_name[QUEUE_NAME_LENGTH];
 	int i;
 
-	ctrlr_ctx = device_get_sysctl_ctx(ctrlr->dev);
+	ctrlr_ctx = &ctrlr->sysctl_ctx;
 	ctrlr_tree = device_get_sysctl_tree(ctrlr->dev);
 	ctrlr_list = SYSCTL_CHILDREN(ctrlr_tree);
 

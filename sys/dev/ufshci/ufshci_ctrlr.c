@@ -397,6 +397,7 @@ ufshci_ctrlr_construct(struct ufshci_controller *ctrlr, device_t dev)
 	ctrlr->io_ready = false;
 	ctrlr->uic_cmd_timeout_in_ms = UFSHCI_UIC_CMD_TIMEOUT_MS;
 	ctrlr->dev = dev;
+	sysctl_ctx_init(&ctrlr->sysctl_ctx);
 	ctrlr->sc_unit = device_get_unit(dev);
 
 	snprintf(ctrlr->sc_name, sizeof(ctrlr->sc_name), "%s",
@@ -508,6 +509,8 @@ ufshci_ctrlr_construct(struct ufshci_controller *ctrlr, device_t dev)
 void
 ufshci_ctrlr_destruct(struct ufshci_controller *ctrlr, device_t dev)
 {
+	/* Drain handlers while the queues and interrupt are still live. */
+	sysctl_ctx_free(&ctrlr->sysctl_ctx);
 	ufshci_ioctl_destruct(ctrlr);
 
 	if (ctrlr->resource == NULL)
