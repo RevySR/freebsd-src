@@ -446,7 +446,9 @@ audio_soc_attach(device_t dev)
 	SLIST_INIT(&sc->aux_devs);
 
 	ret = OF_getprop(node, "simple-audio-card,format", tmp, sizeof(tmp));
-	if (ret == 0) {
+	if (ret != -1) {
+		if (ret < 2 || ret > sizeof(tmp) || tmp[ret - 1] != '\0')
+			return (EINVAL);
 		for (i = 0; i < nitems(ausoc_dai_formats); i++) {
 			if (strcmp(tmp, ausoc_dai_formats[i].name) == 0) {
 				fmt = ausoc_dai_formats[i].fmt;
