@@ -79,7 +79,7 @@ ofw_spibus_attach(device_t dev)
 	phandle_t child;
 	pcell_t clock, paddr;
 	device_t childdev;
-	uint32_t mode = SPIBUS_MODE_NONE;
+	uint32_t mode;
 
 	sc->dev = dev;
 
@@ -105,6 +105,7 @@ ofw_spibus_attach(device_t dev)
 		/*
 		 * Try to get the cpol/cpha mode
 		 */
+		mode = SPIBUS_MODE_NONE;
 		if (OF_hasprop(child, "spi-cpol"))
 			mode = SPIBUS_MODE_CPOL;
 		if (OF_hasprop(child, "spi-cpha")) {
