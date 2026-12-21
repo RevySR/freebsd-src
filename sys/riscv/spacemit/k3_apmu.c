@@ -130,6 +130,10 @@ k3_ccu_unit(device_t dev)
 #define	K3_MPMU_SUCCR1		0x10b0
 #define	K3_MPMU_WDTPCR		0x200
 #define	K3_MPMU_RIPCCR		0x210
+#define	K3_MPMU_FCCR		0x008
+#define	K3_MPMU_ISCCR0		0x040
+#define	K3_MPMU_ISCCR1		0x044
+#define	K3_MPMU_I2S0_SYSCLK	0x1100
 #define	K3_MPMU_I2S_CTRL	0x1114
 #define	APMU_UFS_RESET_N	(1U << 0)
 #define	APMU_UFS_FC		(1U << 8)
@@ -584,6 +588,81 @@ k3_plls(struct k3_ccu *sc, const char *osc)
 }
 
 static void
+k3_audio_clocks(struct k3_ccu *sc, const char *xtal)
+{
+	static const struct k3_ddn sys_ddn = {
+		.mult_shift = 15, .mult_width = 12,
+		.div_shift = 0, .div_width = 15, .prescale = 1
+	};
+	static const struct k3_ddn port_ddn = {
+		.mult_shift = 16, .mult_width = 16,
+		.div_shift = 0, .div_width = 16, .prescale = 2
+	};
+	static const char *base[] = { "k3_i2s_153m", "k3_307m" };
+	static const char *src[] = { "k3_25m6", "k3_i2s_base" };
+	static const char *port2[] = { "k3_i2s_sys", "k3_i2s2_div" };
+	static const struct {
+		u_int port, shift;
+	} ports[] = { { 0, 0 }, { 2, 4 }, { 3, 12 }, { 4, 16 }, { 5, 20 } };
+	const char *sel[] = { "k3_614m", xtal, "k3_pll2_d5", xtal };
+	char name[K3_CLOCK_NAME_SIZE], parent[K3_CLOCK_NAME_SIZE];
+	struct k3_clk c;
+	u_int i, port, shift;
+
+	k3_clock(sc, CLK_MPMU_I2S_153P6, "k3_i2s_153m", "k3_307m",
+	    FACTOR(1, 2), 0);
+	c = (struct k3_clk){ .reg = K3_MPMU_FCCR, .mux_shift = 29,
+	    .mux_mask = 1 };
+	k3_clock_register(sc, CLK_MPMU_I2S_153P6_BASE, "k3_i2s_base",
+	    base, nitems(base), c, 0);
+	c = GATE(K3_MPMU_ISCCR1, 31);
+	c.mux_shift = 30;
+	c.mux_mask = 1;
+	k3_clock_register(sc, CLK_MPMU_I2S_SYSCLK_SRC, "k3_i2s_src", src,
+	    nitems(src), c, 0);
+	c.reg = K3_MPMU_ISCCR0;
+	k3_clock_register(sc, CLK_MPMU_I2S1_SYSCLK_SRC, "k3_i2s1_src", src,
+	    nitems(src), c, 0);
+	c = (struct k3_clk){ .reg = K3_MPMU_ISCCR0, .ddn = &sys_ddn };
+	k3_clock(sc, CLK_MPMU_I2S1_SYSCLK, "k3_i2s1_sys", "k3_i2s1_src", c, 0);
+	c.reg = K3_MPMU_ISCCR1;
+	k3_clock(sc, CLK_MPMU_I2S_SYSCLK, "k3_i2s_sys", "k3_i2s_src", c, 0);
+	k3_clock(sc, CLK_MPMU_I2S_BCLK_FACTOR, "k3_i2s_half", "k3_i2s_sys",
+	    FACTOR(1, 2), 0);
+	c = GATE(K3_MPMU_ISCCR1, 29);
+	c.div_shift = 27;
+	c.div_width = 2;
+	k3_clock(sc, CLK_MPMU_I2S_BCLK, "k3_i2s_bclk", "k3_i2s_half", c, 0);
+
+	/* Port 1 has its own DDN. Port 2 can also use the shared one. */
+	for (i = 0; i < nitems(ports); i++) {
+		port = ports[i].port;
+		shift = ports[i].shift;
+		c = (struct k3_clk){ .reg = K3_MPMU_I2S_CTRL,
+		    .mux_shift = shift, .mux_mask = 3 };
+		snprintf(parent, sizeof(parent), "k3_i2s%u_sel", port);
+		k3_clock_register(sc, CLK_MPMU_I2S0_SYSCLK_SEL + i, parent,
+		    sel, nitems(sel), c, 0);
+		c = (struct k3_clk){
+		    .reg = K3_MPMU_I2S0_SYSCLK + i * sizeof(uint32_t),
+		    .ddn = &port_ddn };
+		snprintf(name, sizeof(name), "k3_i2s%u_div", port);
+		k3_clock(sc, CLK_MPMU_I2S0_SYSCLK_DIV + i, name, parent, c, 0);
+		c = GATE(K3_MPMU_I2S_CTRL, shift + 2);
+		if (port == 2) {
+			c.mux_shift = 8;
+			c.mux_mask = 1;
+			k3_clock_register(sc, CLK_MPMU_I2S2_SYSCLK,
+			    "k3_i2s2_sys", port2, nitems(port2), c, 0);
+		} else {
+			snprintf(parent, sizeof(parent), "k3_i2s%u_sys", port);
+			k3_clock(sc, CLK_MPMU_I2S0_SYSCLK + i, parent, name,
+			    c, 0);
+		}
+	}
+}
+
+static void
 k3_mpmu(struct k3_ccu *sc, const char **ext)
 {
 	static const struct k3_ddn uart_ddn = {
@@ -649,6 +728,7 @@ k3_mpmu(struct k3_ccu *sc, const char **ext)
 	k3_clock(sc, CLK_MPMU_WDT, "k3_wdt", "k3_25m6", GATE(K3_MPMU_WDTPCR, 1), 0);
 	k3_clock(sc, CLK_MPMU_WDT_BUS, "k3_wdt_bus", "k3_apb", GATE(K3_MPMU_WDTPCR, 0), 0);
 	k3_clock(sc, CLK_MPMU_RIPC, "k3_ripc", "k3_apb", GATE(K3_MPMU_RIPCCR, 0), 0);
+	k3_audio_clocks(sc, ext[3]);
 }
 
 /* Adopt the firmware clock tree without changing live peripheral rates. */

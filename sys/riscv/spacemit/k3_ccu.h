@@ -8,6 +8,11 @@
 #define	_SPACEMIT_K3_CCU_H_
 
 /* Additional IDs in the K3 clock binding. */
+#ifndef CLK_MPMU_I2S_SYSCLK
+#define	CLK_MPMU_I2S_SYSCLK	51
+#define	CLK_MPMU_I2S_BCLK_FACTOR 52
+#define	CLK_MPMU_I2S1_SYSCLK_SRC 53
+#endif
 #ifndef CLK_APMU_PCIE_PORTA_DBI
 #define	CLK_APMU_PCIE_PORTA_DBI	89
 #define	CLK_APMU_PCIE_PORTB_DBI	90
