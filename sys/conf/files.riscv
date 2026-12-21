@@ -16,6 +16,10 @@ dev/pci/pci_dw.c		optional	pci fdt
 dev/pci/pci_dw_if.m		optional	pci fdt
 dev/pci/pci_host_generic.c	optional	pci
 dev/pci/pci_host_generic_fdt.c	optional	pci fdt
+dev/sound/fdt/audio_dai_if.m	optional	sound fdt
+dev/sound/fdt/audio_soc.c	optional	sound fdt
+dev/sound/fdt/dummy_codec.c	optional	sound fdt
+dev/sound/fdt/simple_amplifier.c	optional	sound fdt gpio regulator
 dev/uart/uart_cpu_fdt.c		optional	uart fdt
 dev/uart/uart_dev_lowrisc.c	optional	uart_lowrisc
 dev/usb/controller/generic_ehci.c		optional ehci
