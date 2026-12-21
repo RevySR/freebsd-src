@@ -156,7 +156,7 @@ release_aps(void *dummy __unused)
 
 	printf("Release APs\n");
 
-	sbi_send_ipi(mask.__bits);
+	sbi_send_ipi(&mask);
 
 	for (i = 0; i < 2000; i++) {
 		if (atomic_load_acq_int(&smp_started))

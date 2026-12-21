@@ -125,6 +125,8 @@
 
 #ifndef LOCORE
 
+#include <sys/_cpuset.h>
+
 #define	SBI_CALL0(e, f)				SBI_CALL5(e, f, 0, 0, 0, 0, 0)
 #define	SBI_CALL1(e, f, p1)			SBI_CALL5(e, f, p1, 0, 0, 0, 0)
 #define	SBI_CALL2(e, f, p1, p2)			SBI_CALL5(e, f, p1, p2, 0, 0, 0)
@@ -178,7 +180,7 @@ sbi_probe_extension(long id)
 void sbi_set_timer(uint64_t val);
 
 /* IPI extension functions. */
-void sbi_send_ipi(const u_long *hart_mask);
+void sbi_send_ipi(const cpuset_t *harts);
 
 /* RFENCE extension functions. */
 void sbi_remote_fence_i(const u_long *hart_mask);

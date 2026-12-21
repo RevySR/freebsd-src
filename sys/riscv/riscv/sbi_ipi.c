@@ -57,7 +57,7 @@ sbi_ipi_pic_ipi_send(device_t dev, struct intr_irqsrc *isrc, cpuset_t cpus,
 {
 	struct sbi_ipi_softc *sc;
 	struct pcpu *pc;
-	u_long mask;
+	cpuset_t mask;
 	u_int cpu;
 
 	sc = device_get_softc(dev);
@@ -66,12 +66,12 @@ sbi_ipi_pic_ipi_send(device_t dev, struct intr_irqsrc *isrc, cpuset_t cpus,
 	KASSERT(ipi < INTR_IPI_COUNT,
 	    ("%s: not a valid IPI: %u", __func__, ipi));
 
-	mask = 0;
+	CPU_ZERO(&mask);
 	STAILQ_FOREACH(pc, &cpuhead, pc_allcpu) {
 		cpu = pc->pc_cpuid;
 		if (CPU_ISSET(cpu, &cpus)) {
 			atomic_set_32(&sc->pending_ipis[cpu], 1u << ipi);
-			mask |= (1ul << pc->pc_hart);
+			CPU_SET(pc->pc_hart, &mask);
 		}
 	}
 	sbi_send_ipi(&mask);

@@ -127,14 +127,14 @@ aclint_sswi_pic_ipi_send(device_t dev, struct intr_irqsrc *isrc,
     cpuset_t cpus, u_int ipi)
 {
 	uint32_t *pending;
-	u_long mask;
+	cpuset_t mask;
 	u_int cpu;
 
 	KASSERT(isrc == &aclint_sswi.isrc, ("%s: not the IPI isrc", __func__));
 	KASSERT(ipi < INTR_IPI_COUNT,
 	    ("%s: not a valid IPI: %u", __func__, ipi));
 
-	mask = 0;
+	CPU_ZERO(&mask);
 
 	/* Publish the IPI data before setting any pending bits. */
 	atomic_thread_fence_rel();
@@ -145,12 +145,12 @@ aclint_sswi_pic_ipi_send(device_t dev, struct intr_irqsrc *isrc,
 		/* Order the pending bit before the wakeup. */
 		mb();
 		if ((atomic_load_32(pending) & SSWI_WFI) != 0)
-			mask |= 1ul << pcpu_find(cpu)->pc_hart;
+			CPU_SET(pcpu_find(cpu)->pc_hart, &mask);
 		else
 			bus_write_4(aclint_sswi.res[cpu],
 			    aclint_sswi.reg[cpu], 1);
 	}
-	if (mask != 0)
+	if (!CPU_EMPTY(&mask))
 		sbi_send_ipi(&mask);
 }
 
@@ -163,17 +163,13 @@ aclint_sswi_pic_ipi_setup(device_t dev, u_int ipi, struct intr_irqsrc **isrcp)
 	KASSERT(ipi < INTR_IPI_COUNT,
 	    ("%s: not a valid IPI: %u", __func__, ipi));
 
-	/*
-	 * Install the idle interlock only when SSWI was selected.  The
-	 * SBI send interface uses a single hart mask based at hart 0.
-	 */
+	/* Install the idle interlock only when SSWI was selected. */
 	if (!aclint_sswi.active) {
 		aclint_sswi.active = true;
 		CPU_FOREACH(cpu) {
 			pc = pcpu_find(cpu);
 			if (pc->pc_mvendorid == MVENDORID_SPACEMIT &&
-			    pc->pc_marchid == MARCHID_SPACEMIT_A100 &&
-			    pc->pc_hart < sizeof(u_long) * NBBY)
+			    pc->pc_marchid == MARCHID_SPACEMIT_A100)
 				pc->pc_idle_wfi = aclint_sswi_idle;
 		}
 	}

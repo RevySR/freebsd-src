@@ -29,6 +29,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/bus.h>
+#include <sys/cpuset.h>
 #include <sys/eventhandler.h>
 #include <sys/kernel.h>
 #include <sys/malloc.h>
@@ -199,19 +200,31 @@ sbi_set_timer(uint64_t val)
 	}
 }
 
-void
-sbi_send_ipi(const u_long *hart_mask)
+/* SBI v0.2 and later take an XLEN-bit mask and a base hart ID. */
+static void
+sbi_call_harts(u_long ext, u_long fid, const cpuset_t *harts, u_long arg2,
+    u_long arg3, u_long arg4)
 {
 	struct sbi_ret ret __diagused;
+	u_int i;
 
-	/* Use the IPI legacy replacement extension, if available. */
-	if (has_ipi_extension) {
-		ret = SBI_CALL2(SBI_EXT_ID_IPI, SBI_IPI_SEND_IPI,
-		    *hart_mask, 0);
+	for (i = 0; i < _NCPUWORDS; i++) {
+		if (harts->__bits[i] == 0)
+			continue;
+		ret = SBI_CALL5(ext, fid, harts->__bits[i], i * _NCPUBITS,
+		    arg2, arg3, arg4);
 		MPASS(ret.error == SBI_SUCCESS);
-	} else {
-		(void)SBI_CALL1(SBI_SEND_IPI, 0, (uint64_t)hart_mask);
 	}
+}
+
+void
+sbi_send_ipi(const cpuset_t *harts)
+{
+
+	if (has_ipi_extension)
+		sbi_call_harts(SBI_EXT_ID_IPI, SBI_IPI_SEND_IPI, harts, 0, 0, 0);
+	else
+		(void)SBI_CALL1(SBI_SEND_IPI, 0, (uint64_t)harts->__bits);
 }
 
 void
