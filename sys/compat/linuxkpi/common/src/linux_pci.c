@@ -1325,7 +1325,7 @@ linuxkpi_pci_release_region(struct pci_dev *pdev, int bar)
 	}
 
 	TAILQ_FOREACH_SAFE(mmio, &pdev->mmio, next, p) {
-		if (rle->res != (void *)rman_get_bushandle(mmio->res))
+		if (rle->res != mmio->res)
 			continue;
 		TAILQ_REMOVE(&pdev->mmio, mmio, next);
 		free(mmio, M_DEVBUF);
