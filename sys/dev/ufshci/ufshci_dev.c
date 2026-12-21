@@ -85,6 +85,46 @@ ufshci_dev_read_unit_descriptor(struct ufshci_controller *ctrlr, uint8_t lun,
 	    desc, sizeof(struct ufshci_unit_descriptor)));
 }
 
+int
+ufshci_dev_read_health(struct ufshci_controller *ctrlr,
+    struct ufshci_device_healthd_descriptor *desc)
+{
+	const struct ufshci_query_param param = {
+		.function = UFSHCI_QUERY_FUNC_STANDARD_READ_REQUEST,
+		.opcode = UFSHCI_QUERY_OPCODE_READ_DESCRIPTOR,
+		.type = UFSHCI_DESC_TYPE_DEVICE_HEALTH,
+		.desc_size = sizeof(*desc),
+	};
+	struct ufshci_completion_poll_status status;
+	const struct ufshci_query_response_upiu *rsp;
+	size_t len;
+	int error;
+
+	if (ctrlr->is_failed)
+		return (ENXIO);
+	if (!ctrlr->io_ready)
+		return (EBUSY);
+	error = ufshci_dev_send_query(ctrlr, param, &status, __func__);
+	if (error != 0)
+		return (error);
+
+	/* Older devices omit the refresh counters after VendorPropInfo. */
+	rsp = &status.cpl.response_upiu.query_response_upiu;
+	len = be16toh(rsp->header.data_segment_length);
+	if (rsp->header.trans_code !=
+	    UFSHCI_UPIU_TRANSACTION_CODE_QUERY_RESPONSE ||
+	    rsp->opcode != param.opcode || rsp->idn != param.type ||
+	    len != be16toh(rsp->length) || len > sizeof(*desc) ||
+	    len < offsetof(struct ufshci_device_healthd_descriptor,
+	    VendorPropInfo))
+		return (EIO);
+	memset(desc, 0, sizeof(*desc));
+	memcpy(desc, rsp->command_data, len);
+	if (desc->bLength != len || desc->bDescriptorIDN != param.type)
+		return (EIO);
+	return (0);
+}
+
 static int
 ufshci_dev_read_flag(struct ufshci_controller *ctrlr,
     enum ufshci_flags flag_type, uint8_t *flag)

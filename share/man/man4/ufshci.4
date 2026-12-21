@@ -7,7 +7,7 @@
 .\"
 .\" Author: Jaeyoon Choi <j_yoon.choi@samsung.com>
 .\"
-.Dd October 23, 2026
+.Dd December 22, 2026
 .Dt UFSHCI 4
 .Os
 .Sh NAME
@@ -114,6 +114,14 @@ nodes are currently implemented:
 (R) Host controller minor version.
 .It Va dev.ufshci.0.major_version
 (R) Host controller major version.
+.It Va dev.ufshci.0.health.eol_info
+(R) Pre-end-of-life status code from the device health descriptor.
+.It Va dev.ufshci.0.health.life_time_estimation_a
+.It Va dev.ufshci.0.health.life_time_estimation_b
+(R) Device lifetime estimate codes A and B.
+The three health variables return the raw UFS codes.
+Read each variable by name to query the device.
+General sysctl listings omit these variables.
 .It Va dev.ufshci.0.wb_enabled
 (R) WriteBooster enable/disable.
 .It Va dev.ufshci.0.wb_flush_enabled

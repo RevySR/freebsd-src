@@ -14,6 +14,20 @@
 #include "ufshci_reg.h"
 
 static int
+ufshci_sysctl_health(SYSCTL_HANDLER_ARGS)
+{
+	struct ufshci_device_healthd_descriptor desc;
+	int error;
+
+	if (req->oldptr == NULL)
+		return (sysctl_handle_8(oidp, NULL, 0, req));
+	error = ufshci_dev_read_health(arg1, &desc);
+	if (error != 0)
+		return (error);
+	return (sysctl_handle_8(oidp, (uint8_t *)&desc + arg2, 0, req));
+}
+
+static int
 ufshci_sysctl_timeout_period(SYSCTL_HANDLER_ARGS)
 {
 	uint32_t *ptr = arg1;
@@ -187,7 +201,7 @@ void
 ufshci_sysctl_initialize_ctrlr(struct ufshci_controller *ctrlr)
 {
 	struct sysctl_ctx_list *ctrlr_ctx;
-	struct sysctl_oid *ctrlr_tree, *que_tree, *ioq_tree;
+	struct sysctl_oid *ctrlr_tree, *que_tree, *ioq_tree, *health_tree;
 	struct sysctl_oid_list *ctrlr_list, *ioq_list;
 	struct ufshci_device *dev = &ctrlr->ufs_dev;
 #define QUEUE_NAME_LENGTH 16
@@ -214,6 +228,24 @@ ufshci_sysctl_initialize_ctrlr(struct ufshci_controller *ctrlr)
 
 	SYSCTL_ADD_UINT(ctrlr_ctx, ctrlr_list, OID_AUTO, "cap", CTLFLAG_RD,
 	    &ctrlr->cap, 0, "Host controller capabilities register value");
+
+	/* Avoid sending device queries during a general sysctl walk. */
+	health_tree = SYSCTL_ADD_NODE(ctrlr_ctx, ctrlr_list, OID_AUTO, "health",
+	    CTLFLAG_RD | CTLFLAG_MPSAFE | CTLFLAG_SKIP, NULL, "Device health");
+	SYSCTL_ADD_PROC(ctrlr_ctx, SYSCTL_CHILDREN(health_tree), OID_AUTO,
+	    "eol_info", CTLTYPE_U8 | CTLFLAG_RD | CTLFLAG_MPSAFE, ctrlr,
+	    offsetof(struct ufshci_device_healthd_descriptor, bPreEOLInfo),
+	    ufshci_sysctl_health, "CU", "Pre-end-of-life status");
+	SYSCTL_ADD_PROC(ctrlr_ctx, SYSCTL_CHILDREN(health_tree), OID_AUTO,
+	    "life_time_estimation_a", CTLTYPE_U8 | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    ctrlr, offsetof(struct ufshci_device_healthd_descriptor,
+	    bDeviceLifeTimeEstA),
+	    ufshci_sysctl_health, "CU", "Device lifetime estimate A");
+	SYSCTL_ADD_PROC(ctrlr_ctx, SYSCTL_CHILDREN(health_tree), OID_AUTO,
+	    "life_time_estimation_b", CTLTYPE_U8 | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    ctrlr, offsetof(struct ufshci_device_healthd_descriptor,
+	    bDeviceLifeTimeEstB),
+	    ufshci_sysctl_health, "CU", "Device lifetime estimate B");
 
 	SYSCTL_ADD_BOOL(ctrlr_ctx, ctrlr_list, OID_AUTO, "wb_enabled",
 	    CTLFLAG_RD, &dev->is_wb_enabled, 0, "WriteBooster enable/disable");
