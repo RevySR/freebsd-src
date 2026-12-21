@@ -325,6 +325,9 @@ aplic_map_intr(device_t dev, struct intr_map_data *data,
 	irq = daf->cells[0];
 	type = daf->cells[1];
 
+	if (sc->isrcs[irq].isrc.isrc_handlers != 0 &&
+	    sc->isrcs[irq].type != type)
+		return (EINVAL);
 	sc->isrcs[irq].type = type;
 	*isrcp = &sc->isrcs[irq].isrc;
 
@@ -601,6 +604,9 @@ aplic_setup_intr(device_t dev, struct intr_irqsrc *isrc, struct resource *res,
 	struct aplic_softc *sc;
 	uint32_t reg;
 
+	/* Additional handlers share the existing source and its affinity. */
+	if (isrc->isrc_handlers != 0)
+		return (0);
 	CPU_ZERO(&isrc->isrc_cpu);
 
 	sc = device_get_softc(dev);
