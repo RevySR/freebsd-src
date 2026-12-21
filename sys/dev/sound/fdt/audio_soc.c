@@ -54,6 +54,8 @@ struct audio_soc_channel {
 	struct pcm_channel	*pcm;	/* PCM channel */
 	struct snd_dbuf		*buf;	/* PCM buffer */
 	int			dir;	/* direction */
+	bus_dma_tag_t		tag;
+	unsigned int		size;
 };
 
 struct audio_soc_softc {
@@ -77,6 +79,7 @@ struct audio_soc_softc {
 	 */
 	uint32_t		format;
 	uint32_t		link_mclk_fs;
+	bool			dma;
 };
 
 static struct ofw_compat_data compat_data[] = {
@@ -131,13 +134,6 @@ audio_soc_reverse_clocks(uint32_t format)
 	return AUDIO_DAI_FORMAT(fmt, pol, clk);
 }
 
-static uint32_t
-audio_soc_chan_setblocksize(kobj_t obj, void *data, uint32_t blocksz)
-{
-
-	return (blocksz);
-}
-
 static int
 audio_soc_chan_setformat(kobj_t obj, void *data, uint32_t format)
 {
@@ -151,42 +147,89 @@ audio_soc_chan_setformat(kobj_t obj, void *data, uint32_t format)
 	return AUDIO_DAI_SET_CHANFORMAT(sc->cpu_dev, format);
 }
 
+static int
+audio_soc_set_sysclk(struct audio_soc_softc *sc, uint32_t speed)
+{
+	struct audio_soc_aux_node *aux;
+	uint32_t rate;
+	int error;
+
+	if (sc->link_mclk_fs == 0)
+		return (0);
+	if (speed > UINT32_MAX / sc->link_mclk_fs)
+		return (ERANGE);
+	rate = speed * sc->link_mclk_fs;
+	error = AUDIO_DAI_SET_SYSCLK(sc->cpu_dev, rate, AUDIO_DAI_CLOCK_IN);
+	if (error != 0)
+		device_printf(sc->dev, "failed to set sysclk for CPU node\n");
+	if (AUDIO_DAI_SET_SYSCLK(sc->codec_dev, rate, AUDIO_DAI_CLOCK_OUT))
+		device_printf(sc->dev, "failed to set sysclk for codec node\n");
+	SLIST_FOREACH(aux, &sc->aux_devs, link) {
+		if (AUDIO_DAI_SET_SYSCLK(aux->dev, rate, AUDIO_DAI_CLOCK_OUT))
+			device_printf(sc->dev, "failed to set sysclk for aux node\n");
+	}
+	return (error);
+}
+
+static void
+audio_soc_set_codec_speed(struct audio_soc_softc *sc, uint32_t speed)
+{
+	struct audio_soc_aux_node *aux;
+
+	AUDIO_DAI_SET_CHANSPEED(sc->codec_dev, speed);
+	SLIST_FOREACH(aux, &sc->aux_devs, link)
+		AUDIO_DAI_SET_CHANSPEED(aux->dev, speed);
+}
+
 static uint32_t
 audio_soc_chan_setspeed(kobj_t obj, void *data, uint32_t speed)
 {
+	struct audio_soc_channel *ch = data;
+	struct audio_soc_softc *sc = ch->sc;
 
-	struct audio_soc_softc *sc;
-	struct audio_soc_channel *ausoc_chan;
-	uint32_t rate;
-	struct audio_soc_aux_node *aux_node;
+	/* DMA channels program clocks once the hardware rate is known. */
+	if (ch->tag != NULL)
+		return (AUDIO_DAI_SET_CHANSPEED(sc->cpu_dev, speed));
 
-	ausoc_chan = data;
-	sc = ausoc_chan->sc;
-
-	if (sc->link_mclk_fs) {
-		rate = speed * sc->link_mclk_fs;
-		if (AUDIO_DAI_SET_SYSCLK(sc->cpu_dev, rate, AUDIO_DAI_CLOCK_IN))
-			device_printf(sc->dev, "failed to set sysclk for CPU node\n");
-
-		if (AUDIO_DAI_SET_SYSCLK(sc->codec_dev, rate, AUDIO_DAI_CLOCK_OUT))
-			device_printf(sc->dev, "failed to set sysclk for codec node\n");
-
-		SLIST_FOREACH(aux_node, &sc->aux_devs, link) {
-			if (AUDIO_DAI_SET_SYSCLK(aux_node->dev, rate, AUDIO_DAI_CLOCK_OUT))
-				device_printf(sc->dev, "failed to set sysclk for aux node\n");
-		}
-	}
-
-	/*
-	 * Let CPU node determine speed
-	 */
+	(void)audio_soc_set_sysclk(sc, speed);
 	speed = AUDIO_DAI_SET_CHANSPEED(sc->cpu_dev, speed);
-	AUDIO_DAI_SET_CHANSPEED(sc->codec_dev, speed);
-	SLIST_FOREACH(aux_node, &sc->aux_devs, link) {
-		AUDIO_DAI_SET_CHANSPEED(aux_node->dev, speed);
-	}
-
+	audio_soc_set_codec_speed(sc, speed);
 	return (speed);
+}
+
+static int
+audio_soc_chan_setfragments(kobj_t obj, void *data, uint32_t blocksz,
+    uint32_t blockcnt)
+{
+	struct audio_soc_channel *ch = data;
+	struct audio_soc_softc *sc = ch->sc;
+	int error;
+
+	if (ch->tag == NULL)
+		return (ENOTSUP);
+
+	/* PCM drops the channel lock here, so clock changes may sleep. */
+	error = audio_soc_set_sysclk(sc, ch->buf->spd);
+	if (error != 0)
+		return (error);
+	error = AUDIO_DAI_PREPARE_DMA(sc->cpu_dev, ch->dir, ch->buf, blocksz,
+	    blockcnt);
+	if (error != 0)
+		return (error);
+	audio_soc_set_codec_speed(sc, ch->buf->spd);
+	return (0);
+}
+
+static uint32_t
+audio_soc_chan_setblocksize(kobj_t obj, void *data, uint32_t blocksz)
+{
+	struct audio_soc_channel *ch = data;
+
+	if (ch->tag == NULL)
+		return (blocksz);
+	if (audio_soc_chan_setfragments(obj, data, blocksz, 0) != 0)
+		return (0);
+	return (ch->buf->blksz);
 }
 
 static uint32_t
@@ -209,11 +252,15 @@ audio_soc_chan_init(kobj_t obj, void *devinfo, struct snd_dbuf *b,
 	void *buffer;
 
 	ausoc_chan = devinfo;
-	buffer = malloc(AUDIO_BUFFER_SIZE, M_DEVBUF, M_WAITOK | M_ZERO);
-
-	if (sndbuf_setup(b, buffer, AUDIO_BUFFER_SIZE) != 0) {
-		free(buffer, M_DEVBUF);
-		return NULL;
+	if (ausoc_chan->tag != NULL) {
+		if (sndbuf_alloc(b, ausoc_chan->tag, 0, ausoc_chan->size) != 0)
+			return (NULL);
+	} else {
+		buffer = malloc(AUDIO_BUFFER_SIZE, M_DEVBUF, M_WAITOK | M_ZERO);
+		if (sndbuf_setup(b, buffer, AUDIO_BUFFER_SIZE) != 0) {
+			free(buffer, M_DEVBUF);
+			return (NULL);
+		}
 	}
 
 	ausoc_chan->dir = dir;
@@ -249,8 +296,11 @@ audio_soc_chan_free(kobj_t obj, void *data)
 
 	ausoc_chan = (struct audio_soc_channel *)data;
 
-	buffer = ausoc_chan->buf->buf;
-	free(buffer, M_DEVBUF);
+	/* sndbuf_destroy() releases buffers allocated with sndbuf_alloc(). */
+	if (ausoc_chan->tag == NULL) {
+		buffer = ausoc_chan->buf->buf;
+		free(buffer, M_DEVBUF);
+	}
 
 	return (0);
 }
@@ -273,6 +323,7 @@ static kobj_method_t audio_soc_chan_methods[] = {
 	KOBJMETHOD(channel_setformat,	audio_soc_chan_setformat),
 	KOBJMETHOD(channel_setspeed,	audio_soc_chan_setspeed),
 	KOBJMETHOD(channel_setblocksize,audio_soc_chan_setblocksize),
+	KOBJMETHOD(channel_setfragments,audio_soc_chan_setfragments),
 	KOBJMETHOD(channel_trigger,	audio_soc_chan_trigger),
 	KOBJMETHOD(channel_getptr,	audio_soc_chan_getptr),
 	KOBJMETHOD(channel_getcaps,	audio_soc_chan_getcaps),
@@ -307,6 +358,25 @@ audio_soc_probe(device_t dev)
 	}
 
 	return (ENXIO);
+}
+
+static int
+audio_soc_add_channel(struct audio_soc_softc *sc, struct audio_soc_channel *ch,
+    int dir)
+{
+	int error;
+
+	ch->sc = sc;
+	error = AUDIO_DAI_GET_DMA(sc->cpu_dev, dir, &ch->tag, &ch->size);
+	if (error == ENXIO)
+		return (0);
+	if (error == 0) {
+		if (ch->tag == NULL || ch->size == 0)
+			return (EINVAL);
+		sc->dma = true;
+	} else if (error != EOPNOTSUPP)
+		return (error);
+	return (pcm_addchan(sc->dev, dir, &audio_soc_chan_class, ch));
 }
 
 static void
@@ -403,18 +473,33 @@ audio_soc_init(void *arg)
 		AUDIO_DAI_SETUP_MIXER(aux_node->dev, sc->dev);
 	}
 
-	sc->play_channel.sc = sc;
-	sc->rec_channel.sc = sc;
-
-	pcm_addchan(sc->dev, PCMDIR_PLAY, &audio_soc_chan_class, &sc->play_channel);
-	pcm_addchan(sc->dev, PCMDIR_REC, &audio_soc_chan_class, &sc->rec_channel);
-
-	if (pcm_register(sc->dev, "at simplebus")) {
-		device_printf(sc->dev, "failed to register PCM\n");
+	if (audio_soc_add_channel(sc, &sc->play_channel, PCMDIR_PLAY) != 0 ||
+	    audio_soc_add_channel(sc, &sc->rec_channel, PCMDIR_REC) != 0 ||
+	    (sc->info.playcount == 0 && sc->info.reccount == 0)) {
+		device_printf(sc->dev, "failed to add PCM channels\n");
+		pcm_unregister(sc->dev);
 		return;
 	}
 
-	AUDIO_DAI_SETUP_INTR(sc->cpu_dev, audio_soc_intr, sc);
+	if (sc->dma) {
+		if (AUDIO_DAI_SETUP_INTR(sc->cpu_dev, audio_soc_intr, sc) != 0) {
+			device_printf(sc->dev, "failed to set up DMA interrupts\n");
+			pcm_unregister(sc->dev);
+			return;
+		}
+		device_busy(sc->cpu_dev);
+	}
+	if (pcm_register(sc->dev, "at simplebus")) {
+		device_printf(sc->dev, "failed to register PCM\n");
+		if (sc->dma) {
+			AUDIO_DAI_TEARDOWN_INTR(sc->cpu_dev);
+			device_unbusy(sc->cpu_dev);
+		}
+		pcm_unregister(sc->dev);
+		return;
+	}
+	if (!sc->dma)
+		AUDIO_DAI_SETUP_INTR(sc->cpu_dev, audio_soc_intr, sc);
 }
 
 static int
@@ -508,8 +593,16 @@ audio_soc_detach(device_t dev)
 {
 	struct audio_soc_softc *sc;
 	struct audio_soc_aux_node *aux;
+	int error;
 
 	sc = device_get_softc(dev);
+	if (sc->dma && PCM_REGISTERED(&sc->info)) {
+		error = AUDIO_DAI_TEARDOWN_INTR(sc->cpu_dev);
+		if (error != 0)
+			return (error);
+		pcm_unregister(dev);
+		device_unbusy(sc->cpu_dev);
+	}
 	free(sc->name, M_DEVBUF);
 
 	while ((aux = SLIST_FIRST(&sc->aux_devs)) != NULL) {

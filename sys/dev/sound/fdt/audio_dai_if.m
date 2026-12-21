@@ -28,9 +28,41 @@ CODE {
 	#include <sys/param.h>
 	#include <sys/bus.h>
 	#include <dev/sound/pcm/sound.h>
+
+	static int
+	audio_dai_no_dma(device_t dev, int dir, bus_dma_tag_t *tag,
+	    unsigned int *size)
+	{
+
+		return (EOPNOTSUPP);
+	}
 }
 
 INTERFACE audio_dai;
+
+# A CPU DAI may supply a DMA tag and a maximum PCM buffer size per
+# direction.  ENXIO means the direction is absent, EOPNOTSUPP selects PIO.
+METHOD int get_dma {
+	device_t	dev;
+	int		dir;
+	bus_dma_tag_t	*tag;
+	unsigned int	*size;
+} DEFAULT audio_dai_no_dma;
+
+# Size the DMA periods and configure the stream with the PCM lock dropped.
+# A zero block count leaves the number of periods up to the DAI.
+METHOD int prepare_dma {
+	device_t	dev;
+	int		dir;
+	struct snd_dbuf	*buf;
+	unsigned int	blocksize;
+	unsigned int	blockcount;
+}
+
+# Stop DMA and drain notifications before the PCM buffers are released.
+METHOD int teardown_intr {
+	device_t	dev;
+}
 
 # set DAI format for communications between CPU/codec nodes
 METHOD int init {
