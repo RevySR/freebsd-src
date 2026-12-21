@@ -188,6 +188,15 @@ The SPI mode (0-3) to use when communicating with this device.
 .Bl -tag -width "dev.mx25l.%d.jedec_id"
 .It Va dev.mx25l.%d.jedec_id
 The manufacturer and device ID as six hexadecimal digits.
+.It Va dev.mx25l.%d.sfdp
+The binary Serial Flash Discoverable Parameters (SFDP) data.
+When the controller supports the Read SFDP command, the driver caches
+the header, directory and tables at attach time.
+This variable is absent if the read fails, the directory is invalid,
+or the data exceeds 16 KiB.
+Use
+.Cm sysctl -b
+to read the cached bytes.
 .El
 .Sh FILES
 .Bl -tag -width /dev/flash/spi?

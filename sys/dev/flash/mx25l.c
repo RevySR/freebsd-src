@@ -34,6 +34,7 @@
 #include <sys/bio.h>
 #include <sys/bus.h>
 #include <sys/conf.h>
+#include <sys/endian.h>
 #include <sys/kernel.h>
 #include <sys/kthread.h>
 #include <sys/lock.h>
@@ -71,6 +72,30 @@
  */
 #define	MX25L_SECTORSIZE	512
 
+/* JESD216 stores parameter table lengths in 32-bit words. */
+#define	SFDP_MAJOR		1
+#define	SFDP_BFPT_ID		0xff00
+#define	SFDP_BFPT_MIN_WORDS	9
+/* Bound the cache independently of the flash-supplied table pointers. */
+#define	SFDP_MAX_SIZE		(16 * 1024)
+
+struct sfdp_header {
+	uint8_t		signature[4];
+	uint8_t		minor;
+	uint8_t		major;
+	uint8_t		nph;		/* Parameter header count minus one */
+	uint8_t		access;
+};
+
+struct sfdp_param_header {
+	uint8_t		id_lo;
+	uint8_t		minor;
+	uint8_t		major;
+	uint8_t		words;
+	uint8_t		pointer[3];
+	uint8_t		id_hi;
+};
+
 struct mx25l_flash_ident
 {
 	const char	*name;
@@ -87,6 +112,7 @@ struct mx25l_softc
 	device_t	sc_parent;
 	struct sysctl_ctx_list sc_sysctl_ctx;
 	char		sc_jedec_id[sizeof("ffffff")];
+	uint8_t		*sc_sfdp;
 	unsigned int	sc_erasesize;
 	struct mtx	sc_mtx;
 	struct disk	*sc_disk;
@@ -226,6 +252,77 @@ mx25l_get_device_ident(struct mx25l_softc *sc)
 	    "Unknown SPI flash device. Vendor: %02x, device id: %04x\n",
 	    manufacturer_id, dev_id);
 	return (NULL);
+}
+
+static int
+mx25l_read_sfdp(struct mx25l_softc *sc, uint32_t addr, void *buf, size_t len)
+{
+	struct spi_command cmd = SPI_COMMAND_INITIALIZER;
+	uint8_t header[] = {
+		CMD_READ_SFDP, addr >> 16, addr >> 8, addr, 0xff
+	};
+
+	memset(buf, 0xff, len);
+	cmd.tx_cmd = cmd.rx_cmd = header;
+	cmd.tx_cmd_sz = cmd.rx_cmd_sz = sizeof(header);
+	cmd.tx_data = cmd.rx_data = buf;
+	cmd.tx_data_sz = cmd.rx_data_sz = len;
+	return (SPIBUS_TRANSFER(sc->sc_parent, sc->sc_dev, &cmd));
+}
+
+/*
+ * Read the directory first, then cache through the end of the last table.
+ * A missing or malformed SFDP area does not invalidate a known JEDEC ID.
+ */
+static void
+mx25l_cache_sfdp(struct mx25l_softc *sc)
+{
+	struct sfdp_header hdr;
+	struct sfdp_param_header *ph;
+	uint8_t *buf;
+	size_t directory, length, offset, size;
+	u_int count, i;
+
+	if (!SPIBUS_SUPPORTS_OP(sc->sc_parent, sc->sc_dev, CMD_READ_SFDP, 1))
+		return;
+	if (mx25l_read_sfdp(sc, 0, &hdr, sizeof(hdr)) != 0 ||
+	    memcmp(hdr.signature, "SFDP", sizeof(hdr.signature)) != 0 ||
+	    hdr.major != SFDP_MAJOR)
+		return;
+
+	count = hdr.nph + 1;
+	directory = sizeof(hdr) + count * sizeof(*ph);
+	buf = malloc(directory, M_DEVBUF, M_WAITOK);
+	memcpy(buf, &hdr, sizeof(hdr));
+	ph = (struct sfdp_param_header *)(buf + sizeof(hdr));
+	if (mx25l_read_sfdp(sc, sizeof(hdr), ph, count * sizeof(*ph)) != 0)
+		goto fail;
+	if (((ph->id_hi << 8) | ph->id_lo) != SFDP_BFPT_ID ||
+	    ph->major != SFDP_MAJOR || ph->words < SFDP_BFPT_MIN_WORDS)
+		goto fail;
+
+	size = directory;
+	for (i = 0; i < count; i++) {
+		offset = le16dec(ph[i].pointer) | (ph[i].pointer[2] << 16);
+		length = ph[i].words * sizeof(uint32_t);
+		if (length == 0 || offset < directory ||
+		    offset > SFDP_MAX_SIZE - length)
+			goto fail;
+		size = MAX(size, offset + length);
+	}
+	buf = realloc(buf, size, M_DEVBUF, M_WAITOK);
+	if (mx25l_read_sfdp(sc, directory, buf + directory,
+	    size - directory) != 0)
+		goto fail;
+	if (SYSCTL_ADD_OPAQUE(&sc->sc_sysctl_ctx,
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(sc->sc_dev)), OID_AUTO,
+	    "sfdp", CTLFLAG_RD, buf, size, "",
+	    "Serial Flash Discoverable Parameters") == NULL)
+		goto fail;
+	sc->sc_sfdp = buf;
+	return;
+fail:
+	free(buf, M_DEVBUF);
 }
 
 static int
@@ -548,6 +645,7 @@ mx25l_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "jedec_id", CTLFLAG_RD, sc->sc_jedec_id, 0,
 	    "JEDEC manufacturer and device ID");
+	mx25l_cache_sfdp(sc);
 
 	sc->sc_disk = disk_alloc();
 	sc->sc_disk->d_open = mx25l_open;
@@ -608,6 +706,7 @@ mx25l_detach(device_t dev)
 
 	if (err == 0 && sc->sc_taskstate == TSTATE_STOPPED) {
 		sysctl_ctx_free(&sc->sc_sysctl_ctx);
+		free(sc->sc_sfdp, M_DEVBUF);
 		disk_destroy(sc->sc_disk);
 		bioq_flush(&sc->sc_bio_queue, NULL, ENXIO);
 		M25PXX_LOCK_DESTROY(sc);
