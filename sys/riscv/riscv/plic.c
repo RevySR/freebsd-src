@@ -60,6 +60,8 @@
 
 #define	PLIC_ENABLE_BASE	0x002000U
 #define	PLIC_ENABLE_STRIDE	0x80U
+#define	PLIC_ENABLE_BITS	(sizeof(uint32_t) * NBBY)
+#define	PLIC_ENABLE_WORD(irq)	((irq) / PLIC_ENABLE_BITS)
 
 #define	PLIC_CONTEXT_BASE	0x200000U
 #define	PLIC_CONTEXT_STRIDE	0x1000U
@@ -68,7 +70,8 @@
 
 #define	PLIC_PRIORITY(_irq)	(PLIC_PRIORITY_BASE + (_irq) * sizeof(uint32_t))
 #define	PLIC_ENABLE(_sc, _irq, _cpu)					\
-    (_sc->contexts[_cpu].enable_offset + ((_irq) / 32) * sizeof(uint32_t))
+    (_sc->contexts[_cpu].enable_offset +				\
+    PLIC_ENABLE_WORD(_irq) * sizeof(uint32_t))
 #define	PLIC_THRESHOLD(_sc, _cpu)					\
     (_sc->contexts[_cpu].context_offset + PLIC_CONTEXT_THRESHOLD)
 #define	PLIC_CLAIM(_sc, _cpu)						\
@@ -549,16 +552,17 @@ plic_bind_intr(device_t dev, struct intr_irqsrc *isrc)
 {
 	struct plic_softc *sc;
 	struct plic_irqsrc *src;
-	uint32_t reg;
+	uint32_t mask, reg;
 	u_int cpu;
 
 	sc = device_get_softc(dev);
 	src = (struct plic_irqsrc *)isrc;
+	mask = 1U << (src->irq % PLIC_ENABLE_BITS);
 
 	/* Disable the interrupt source on all CPUs. */
 	CPU_FOREACH(cpu) {
 		reg = RD4(sc, PLIC_ENABLE(sc, src->irq, cpu));
-		reg &= ~(1 << (src->irq % 32));
+		reg &= ~mask;
 		WR4(sc, PLIC_ENABLE(sc, src->irq, cpu), reg);
 	}
 
@@ -575,7 +579,7 @@ plic_bind_intr(device_t dev, struct intr_irqsrc *isrc)
 
 	/* Enable the interrupt on the selected CPU only. */
 	reg = RD4(sc, PLIC_ENABLE(sc, src->irq, cpu));
-	reg |= (1 << (src->irq % 32));
+	reg |= mask;
 	WR4(sc, PLIC_ENABLE(sc, src->irq, cpu), reg);
 
 	return (0);
