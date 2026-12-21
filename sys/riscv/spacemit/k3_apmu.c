@@ -106,6 +106,7 @@ k3_ccu_unit(device_t dev)
 #define	APBC_IR1_CLK_RST	0x01c
 #define	APBC_TSEN_CLK_RST	0x06c
 #define	APBC_IPC_CLK_RST	0x090
+#define	APBC_SSP_BCLK_SHIFT	3
 #define	APBC_SSPA5_CLK_RST	0x164
 #define	APMU_UFS_CLK_RES_CTRL	0x268
 #define	APMU_QSPI_CLK_RES_CTRL	0x60
@@ -731,6 +732,60 @@ k3_mpmu(struct k3_ccu *sc, const char **ext)
 	k3_audio_clocks(sc, ext[3]);
 }
 
+/* Each synchronous serial port has its own bit clock selector. */
+static void
+k3_ssp_clocks(struct k3_ccu *sc, const char *xtal)
+{
+	static const struct {
+		const char *name;
+		uint16_t reg;
+		int bclk, core, bus;
+	} ports[] = {
+#define	SSP(port, label, offset)					\
+		{ "k3_" label, offset, CLK_APBC_ ## port ## _BCLK,	\
+		    CLK_APBC_ ## port, CLK_APBC_ ## port ## _BUS }
+		SSP(I2S0, "i2s0", 0x080),
+		SSP(I2S1, "i2s1", 0x084),
+		SSP(I2S2, "i2s2", 0x088),
+		SSP(I2S3, "i2s3", 0x08c),
+		SSP(I2S4, "i2s4", 0x160),
+		SSP(I2S5, "i2s5", APBC_SSPA5_CLK_RST),
+#undef SSP
+		{ "k3_spi0", 0x158, CLK_APBC_SPI0_I2S_BCLK,
+		    CLK_APBC_SPI0, CLK_APBC_SPI0_BUS },
+		{ "k3_spi1", 0x15c, CLK_APBC_SPI1_I2S_BCLK,
+		    CLK_APBC_SPI1, CLK_APBC_SPI1_BUS },
+		{ "k3_spi3", 0x07c, CLK_APBC_SPI3_I2S_BCLK,
+		    CLK_APBC_SPI3, CLK_APBC_SPI3_BUS },
+	};
+	const char *bclk[] = { xtal, "k3_i2s_bclk" };
+	char name[K3_CLOCK_NAME_SIZE], parent[K3_CLOCK_NAME_SIZE];
+	const char *src[] = {
+		"k3_6m", "k3_12m", "k3_25m6", "k3_51m",
+		"k3_3m", "k3_1m6", "k3_800k", parent
+	};
+	struct k3_clk c;
+	u_int i;
+
+	for (i = 0; i < nitems(ports); i++) {
+		snprintf(parent, sizeof(parent), "%s_bclk", ports[i].name);
+		c = (struct k3_clk){ .reg = ports[i].reg,
+		    .mux_shift = APBC_SSP_BCLK_SHIFT, .mux_mask = 1 };
+		k3_clock_register(sc, ports[i].bclk, parent, bclk,
+		    nitems(bclk), c, 0);
+		c = GATE(ports[i].reg, 1);
+		c.mux_shift = APBC_SOURCE_SHIFT;
+		c.mux_mask = K3_APBC_SOURCE_MASK;
+		c.reset_mask = APBC_RESET;
+		c.reset_asserted = APBC_RESET;
+		k3_clock_register(sc, ports[i].core, ports[i].name, src,
+		    nitems(src), c, 0);
+		snprintf(name, sizeof(name), "%s_bus", ports[i].name);
+		k3_clock(sc, ports[i].bus, name, "k3_apb",
+		    GATE(ports[i].reg, 0), 0);
+	}
+}
+
 /* Adopt the firmware clock tree without changing live peripheral rates. */
 static void
 k3_apbc(struct k3_ccu *sc, const char **ext)
@@ -792,6 +847,7 @@ k3_apbc(struct k3_ccu *sc, const char **ext)
 		PAIR(CLK_APBC_CAN0 + i, CLK_APBC_CAN0_BUS + i, can[i],
 		    "can", i, can_src);
 #undef PAIR
+	k3_ssp_clocks(sc, ext[1]);
 	k3_clock(sc, CLK_APBC_GPIO, "k3_gpio", ext[3], GATE(8, 1), 0);
 	k3_clock(sc, CLK_APBC_GPIO_BUS, "k3_gpio_bus", "k3_apb", GATE(8, 0), 0);
 	k3_clock(sc, CLK_APBC_AIB, "k3_aib", ext[3], GATE(0x3c, 1), 0);
