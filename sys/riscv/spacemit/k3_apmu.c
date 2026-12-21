@@ -109,6 +109,11 @@ k3_ccu_unit(device_t dev)
 #define	APBC_SSP_BCLK_SHIFT	3
 #define	APBC_SSPA5_CLK_RST	0x164
 #define	APMU_UFS_CLK_RES_CTRL	0x268
+#define	APMU_SDH0_CLK_RES_CTRL	0x054
+#define	APMU_SDH1_CLK_RES_CTRL	0x058
+#define	APMU_SDH2_CLK_RES_CTRL	0x0e0
+#define	APMU_SDH_FC		(1U << 11)
+#define	APMU_SDH_SOURCE_MASK	0x7U
 #define	APMU_QSPI_CLK_RES_CTRL	0x60
 #define	APMU_DMA_CLK_RES_CTRL	0x64
 #define	APMU_QSPI_FC		(1U << 12)
@@ -893,6 +898,22 @@ k3_apmu(struct k3_ccu *sc, const char *osc)
 	static const char *ufs[] = {
 		"k3_491m", "k3_409m", "k3_pll2_d6", "k3_pll2_d5"
 	};
+	static const char *sd01[] = {
+		"k3_409m", "k3_614m", "k3_pll2_d8", "k3_pll2_d5",
+		NULL, NULL, "k3_pll1_dx"
+	};
+	static const char *sd2[] = {
+		"k3_409m", "k3_614m", "k3_pll2_d8", "k3_819m",
+		NULL, NULL, "k3_pll1_dx"
+	};
+	static const struct {
+		uint16_t reg;
+		const char **parents;
+	} sd[] = {
+		{ APMU_SDH0_CLK_RES_CTRL, sd01 },
+		{ APMU_SDH1_CLK_RES_CTRL, sd01 },
+		{ APMU_SDH2_CLK_RES_CTRL, sd2 },
+	};
 	struct k3_clk c;
 	char name[K3_CLOCK_NAME_SIZE];
 	u_int i, reg, idx, offset;
@@ -973,6 +994,23 @@ k3_apmu(struct k3_ccu *sc, const char *osc)
 		    nitems(ufs), c, 0);
 	k3_clock(sc, CLK_APMU_UFS_REFCLK, "k3_ufs_ref", "k3_pll1_d64",
 	    FACTOR(1, 2), 0);
+	k3_clock(sc, CLK_APMU_SDH_AXI, "k3_sdh_axi", "k3_axi",
+	    GATE(APMU_SDH0_CLK_RES_CTRL, 3), 0);
+	CTASSERT(nitems(sd01) == nitems(sd2));
+	for (i = 0; i < nitems(sd); i++) {
+		c = GATE(sd[i].reg, 4);
+		c.mux_shift = 5;
+		c.mux_mask = APMU_SDH_SOURCE_MASK;
+		c.div_shift = 8;
+		c.div_width = 3;
+		c.fc = APMU_SDH_FC;
+		idx = SOURCE(c.reg, c.mux_shift, c.mux_mask);
+		if (idx >= nitems(sd01) || sd[i].parents[idx] == NULL)
+			continue;
+		snprintf(name, sizeof(name), "k3_sdh%u", i);
+		k3_clock_register(sc, CLK_APMU_SDH0 + i, name,
+		    sd[i].parents, nitems(sd01), c, 0);
+	}
 	for (i = 0; i < nitems(emac); i++) {
 		reg = emac[i];
 		offset = i * (CLK_APMU_EMAC1_BUS - CLK_APMU_EMAC0_BUS);
