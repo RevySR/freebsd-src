@@ -30,6 +30,14 @@
 extern bool riscv_imsic_ipi;
 #endif
 
+/* An interrupt identity is local to a single hart's interrupt file. */
+struct imsic_vector {
+	int	cpu;
+	int	id;
+};
+
+void imsic_activate_msi(device_t dev, struct imsic_vector old,
+    struct imsic_vector target);
 int imsic_alloc_aplic_msi(device_t dev, int cpu, int aplic_irq, int *msi);
 
 #endif /* !_MACHINE_IMSIC_H_ */
