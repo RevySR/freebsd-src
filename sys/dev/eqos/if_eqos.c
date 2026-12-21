@@ -448,7 +448,8 @@ eqos_setup_txbuf(struct eqos_queue *q, struct mbuf **mp, bool stamp)
 		flags = EQOS_TDES3_OWN;
 		len = 0;
 	} else if (sc->tso) {
-		if (m->m_pkthdr.csum_flags & (CSUM_TCP | CSUM_TCP_IPV6))
+		if (m->m_pkthdr.csum_flags &
+		    (CSUM_DELAY_DATA | CSUM_DELAY_DATA_IPV6))
 			flags |= EQOS_TDES3_CIC_FULL;
 		else if (m->m_pkthdr.csum_flags & CSUM_IP)
 			flags |= EQOS_TDES3_CIC_IP;
@@ -1377,9 +1378,9 @@ eqos_hwassist(if_t ifp)
 	uint32_t assist = 0;
 
 	if (if_getcapenable(ifp) & IFCAP_TXCSUM)
-		assist |= CSUM_IP | CSUM_TCP;
+		assist |= CSUM_IP | CSUM_DELAY_DATA;
 	if (if_getcapenable(ifp) & IFCAP_TXCSUM_IPV6)
-		assist |= CSUM_TCP_IPV6;
+		assist |= CSUM_DELAY_DATA_IPV6;
 	if (if_getcapenable(ifp) & IFCAP_TSO4)
 		assist |= CSUM_IP_TSO;
 	if (if_getcapenable(ifp) & IFCAP_TSO6)

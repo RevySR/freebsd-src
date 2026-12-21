@@ -2,7 +2,7 @@
 .\"
 .\" Copyright (c) 2026 Han Gao <gaohan@iscas.ac.cn>
 .\"
-.Dd December 19, 2026
+.Dd December 21, 2026
 .Dt EQOS 4
 .Os
 .Sh NAME
@@ -17,7 +17,13 @@ The
 driver supports DesignWare Ethernet Quality-of-Service controllers.
 It uses the device tree to identify the controller and its PHY.
 The available features depend on the MAC and its platform resources.
-.Ss Receive checksums
+.Ss Checksum offload
+On interfaces with transmit checksum offload,
+.Cm txcsum
+enables IPv4 header checksums and TCP and UDP checksums over IPv4.
+.Cm txcsum6
+enables TCP and UDP checksums over IPv6.
+.Pp
 On controllers with receive checksum offload,
 .Cm rxcsum
 and
