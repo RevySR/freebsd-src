@@ -156,6 +156,7 @@ struct eqos_softc {
 	bool			aal;
 	bool			tso;
 	bool			reset_pending;
+	int			rx_filter_flags;
 };
 
 #define	EQOS_WATCHDOG_TIMEOUT_SECS	3

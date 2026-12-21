@@ -645,9 +645,11 @@ eqos_setup_rxfilter(struct eqos_softc *sc)
 	uint32_t pfil, hash[2];
 	const uint8_t *eaddr;
 	uint32_t val;
+	int flags;
 
 	EQOS_ASSERT_LOCKED(sc);
 
+	flags = if_getflags(ifp);
 	pfil = RD4(sc, GMAC_MAC_PACKET_FILTER);
 	pfil &= ~(GMAC_MAC_PACKET_FILTER_PR |
 	    GMAC_MAC_PACKET_FILTER_PM |
@@ -655,10 +657,10 @@ eqos_setup_rxfilter(struct eqos_softc *sc)
 	    GMAC_MAC_PACKET_FILTER_PCF_MASK);
 	hash[0] = hash[1] = 0xffffffff;
 
-	if ((if_getflags(ifp) & IFF_PROMISC)) {
+	if ((flags & IFF_PROMISC) != 0) {
 		pfil |= GMAC_MAC_PACKET_FILTER_PR |
 		    GMAC_MAC_PACKET_FILTER_PCF_ALL;
-	} else if (sc->no_hash || (if_getflags(ifp) & IFF_ALLMULTI)) {
+	} else if (sc->no_hash || (flags & IFF_ALLMULTI) != 0) {
 		pfil |= GMAC_MAC_PACKET_FILTER_PM;
 	} else {
 		hash[0] = hash[1] = 0;
@@ -681,6 +683,7 @@ eqos_setup_rxfilter(struct eqos_softc *sc)
 
 	/* Packet filter config */
 	WR4(sc, GMAC_MAC_PACKET_FILTER, pfil);
+	sc->rx_filter_flags = flags;
 }
 
 static int
@@ -1401,12 +1404,11 @@ eqos_ioctl(if_t ifp, u_long cmd, caddr_t data)
 	case SIOCSIFFLAGS:
 		if (if_getflags(ifp) & IFF_UP) {
 			if (if_getdrvflags(ifp) & IFF_DRV_RUNNING) {
-				flags = if_getflags(ifp);
-				if ((flags & (IFF_PROMISC|IFF_ALLMULTI))) {
-					EQOS_LOCK(sc);
+				EQOS_LOCK(sc);
+				flags = if_getflags(ifp) ^ sc->rx_filter_flags;
+				if ((flags & (IFF_PROMISC | IFF_ALLMULTI)) != 0)
 					eqos_setup_rxfilter(sc);
-					EQOS_UNLOCK(sc);
-				}
+				EQOS_UNLOCK(sc);
 			} else {
 				eqos_init(sc);
 			}
