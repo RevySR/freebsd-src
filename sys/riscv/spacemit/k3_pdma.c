@@ -93,6 +93,7 @@ struct k3pdma_chan {
     bool loaded;
     u_int index;
     uint32_t *request;
+    struct xdma_sglist direct;
     struct xdma_sglist *sg;
     u_int nseg;
     u_int ndesc;
@@ -572,6 +573,62 @@ k3pdma_received(struct k3pdma_chan *chan, uint32_t *bytes)
     return (EIO);
 }
 
+/* Physical xDMA requests contain bus addresses mapped by the consumer. */
+static int
+k3pdma_channel_request(device_t dev, xdma_channel_t *xchan,
+    struct xdma_request *req)
+{
+    struct k3pdma_chan *chan = xchan->chan;
+    struct k3pdma_softc *sc = chan->sc;
+    struct xdma_sglist sg;
+    int error;
+
+    if (req->req_type != XR_TYPE_PHYS ||
+        (xchan->flags & XCHAN_TYPE_SG) != 0)
+        return (EOPNOTSUPP);
+    if (req->block_num == 0 || req->block_len == 0 ||
+        req->block_num > UINT32_MAX / req->block_len)
+        return (EINVAL);
+    switch (req->operation) {
+    case XDMA_MEMCPY:
+        if (req->direction != XDMA_MEM_TO_MEM)
+            return (EINVAL);
+        break;
+    case XDMA_FIFO:
+        if (req->direction != XDMA_MEM_TO_DEV &&
+            req->direction != XDMA_DEV_TO_MEM)
+            return (EINVAL);
+        break;
+    default:
+        return (EOPNOTSUPP);
+    }
+    sg = (struct xdma_sglist) {
+        .src_addr = req->src_addr,
+        .dst_addr = req->dst_addr,
+        .src_width = req->src_width,
+        .dst_width = req->dst_width,
+        .len = req->block_len * req->block_num,
+        .direction = req->direction,
+    };
+    error = k3pdma_validate(&sg, chan->request != NULL);
+    if (error != 0)
+        return (error);
+
+    mtx_lock(&sc->lock);
+    if (chan->sg != NULL) {
+        mtx_unlock(&sc->lock);
+        return (EBUSY);
+    }
+    chan->direct = sg;
+    chan->sg = &chan->direct;
+    chan->nseg = 1;
+    chan->cursor = 0;
+    chan->offset = 0;
+    chan->bytes = 0;
+    mtx_unlock(&sc->lock);
+    return (0);
+}
+
 static int
 k3pdma_channel_control(device_t dev, xdma_channel_t *xchan, int command)
 {
@@ -582,12 +639,18 @@ k3pdma_channel_control(device_t dev, xdma_channel_t *xchan, int command)
     mtx_lock(&sc->lock);
     switch (command) {
     case XDMA_CMD_BEGIN:
-        error = chan->running ? 0 : EINVAL;
+        error = 0;
+        if (chan->sg == NULL)
+            error = EINVAL;
+        else if (!chan->running)
+            k3pdma_start(chan);
         break;
     case XDMA_CMD_TERMINATE:
         error = k3pdma_stop(chan);
         if (error == 0 && chan->sg != NULL) {
-            k3pdma_retire(xchan, chan->sg, chan->nseg, ECANCELED, 0);
+            if (chan->sg != &chan->direct)
+                k3pdma_retire(xchan, chan->sg, chan->nseg,
+                    ECANCELED, 0);
             chan->sg = NULL;
         }
         break;
@@ -639,8 +702,9 @@ k3pdma_intr(void *arg)
         } else
             status.transferred = chan->bytes;
 
-        k3pdma_retire(chan->xchan, chan->sg, chan->nseg, status.error,
-            status.transferred);
+        if (chan->sg != &chan->direct)
+            k3pdma_retire(chan->xchan, chan->sg, chan->nseg,
+                status.error, status.transferred);
         chan->sg = NULL;
         /* xdma_callback() can submit the next batch synchronously. */
         chan->notifying = true;
@@ -804,6 +868,7 @@ static device_method_t k3pdma_methods[] = {
     DEVMETHOD(xdma_channel_capacity, k3pdma_channel_capacity),
     DEVMETHOD(xdma_channel_prep_sg, k3pdma_channel_prep_sg),
     DEVMETHOD(xdma_channel_submit_sg, k3pdma_channel_submit_sg),
+    DEVMETHOD(xdma_channel_request, k3pdma_channel_request),
     DEVMETHOD(xdma_channel_control, k3pdma_channel_control),
     DEVMETHOD(xdma_ofw_md_data, k3pdma_ofw_md_data),
     DEVMETHOD_END
