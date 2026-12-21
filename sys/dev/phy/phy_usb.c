@@ -143,3 +143,20 @@ int phy_usb_get_mode(phy_t phy, int *usb_mode)
 	PHY_TOPO_UNLOCK();
 	return (rv);
 }
+
+int
+phy_usb_notify_disconnect(phy_t phy, uint8_t portno)
+{
+	struct phynode *phynode = phy->phynode;
+	int error;
+
+	PHY_TOPO_SLOCK();
+	PHYNODE_XLOCK(phynode);
+	if (phynode->enable_cnt == 0)
+		error = ENXIO;
+	else
+		error = PHYNODE_USB_NOTIFY_DISCONNECT(phynode, portno);
+	PHYNODE_UNLOCK(phynode);
+	PHY_TOPO_UNLOCK();
+	return (error);
+}

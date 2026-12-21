@@ -79,5 +79,6 @@ int phynode_usb_get_mode(struct phynode *phynode, int *usb_mode);
 /* Consumer functions. */
 int phy_usb_set_mode(phy_t phy, int usb_mode);
 int phy_usb_get_mode(phy_t phy, int *usb_mode);
+int phy_usb_notify_disconnect(phy_t phy, uint8_t portno);
 
 #endif /*_DEV_PHY_USB_H_*/

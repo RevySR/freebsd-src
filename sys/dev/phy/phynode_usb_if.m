@@ -48,3 +48,9 @@ METHOD int get_mode {
 	struct phynode	*phynode;
 	int		*usb_mode;	/* PHY_USB_MODE_* */
 };
+
+# A device disconnected from the specified one-based root hub port.
+METHOD int notify_disconnect {
+	struct phynode	*phynode;
+	uint8_t		portno;
+};
