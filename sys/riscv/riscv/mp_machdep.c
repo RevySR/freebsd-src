@@ -206,6 +206,7 @@ init_secondary(uint64_t hart)
 	sched_init_ap();
 
 	/* Setup and enable interrupts */
+	riscv_timer_init_hart();
 	intr_pic_init_secondary();
 
 #ifndef EARLY_AP_STARTUP

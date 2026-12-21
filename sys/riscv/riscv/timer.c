@@ -52,6 +52,7 @@
 #include <sys/watchdog.h>
 
 #include <machine/cpufunc.h>
+#include <machine/machdep.h>
 #include <machine/md_var.h>
 #include <machine/sbi.h>
 #include <machine/thead.h>
@@ -102,6 +103,25 @@ set_timecmp(uint64_t timecmp)
 	sbi_set_timer(timecmp);
 }
 
+/* Disarm the previous timer source before unmasking this hart's STIP. */
+void
+riscv_timer_init_hart(void)
+{
+
+	if (has_sstc) {
+		csr_write(stimecmp, UINT64_MAX);
+		return;
+	}
+	/*
+	 * A firmware SBI deadline can still be pending when we switch to
+	 * a local comparator. Both sources signal the same interrupt.
+	 */
+	sbi_set_timer(UINT64_MAX);
+#ifdef SG2042_STIMER
+	(void)sg2042_set_timecmp(UINT64_MAX);
+#endif
+}
+
 static u_int
 riscv_timer_tc_get_timecount(struct timecounter *tc __unused)
 {
@@ -137,8 +157,8 @@ static int
 riscv_timer_et_stop(struct eventtimer *et)
 {
 
-	/* Disable timer interrupts. */
-	csr_clear(sie, SIE_STIE);
+	/* Leave interrupt masking to the local interrupt controller. */
+	set_timecmp(UINT64_MAX);
 
 	return (0);
 }
@@ -234,7 +254,7 @@ riscv_timer_attach(device_t dev)
 		return (ENXIO);
 	}
 
-	/* Setup IRQs handler */
+	riscv_timer_init_hart();
 	error = bus_setup_intr(dev, sc->irq_res, INTR_TYPE_CLK,
 	    riscv_timer_intr, NULL, sc, &sc->ih);
 	if (error != 0) {

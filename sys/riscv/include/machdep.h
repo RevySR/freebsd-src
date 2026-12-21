@@ -46,6 +46,7 @@ extern int early_boot;
 
 void riscv_numa_init(void);
 int riscv_hart_domain(u_int);
+void riscv_timer_init_hart(void);
 void initriscv(struct riscv_bootparams *);
 
 #endif /* _MACHINE_MACHDEP_H_ */
