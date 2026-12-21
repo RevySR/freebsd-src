@@ -66,8 +66,11 @@ struct sgclk_def {
 	uint16_t	reset_div;
 	uint8_t		bit;
 	bool		readonly;
+	uint8_t		mux_id;		/* Downstream system mux, if any. */
 };
 
+#define	SG_BRANCH(n, p, r, d, m) \
+	{ n, p, NULL, DIV, CLKDIV(r), d, 5, false, m }
 #define	SG_DIV(n, p, r, w, d)	{ n, p, NULL, DIV, CLKDIV(r), d, w, false }
 #define	SG_RO(n, p, r, w, d)	{ n, p, NULL, DIV, CLKDIV(r), d, w, true }
 #define	SG_GATE(n, p, b)	{ n, p, NULL, GATE, 4 * ((b) / 32), 0, (b) % 32 }
@@ -77,11 +80,14 @@ struct sgclk_def {
 
 /* Index by the clock specifier in the SG2042 clock-generator binding. */
 static const struct sgclk_def gen[] = {
-	[DIV_CLK_MPLL_RP_CPU_NORMAL_0] = SG_RO("cpu_div0", "cpu_src0", 0, 5, 1),
-	[DIV_CLK_MPLL_AXI_DDR_0] = SG_RO("axi_div0", "axi_src0", 25, 5, 2),
+	[DIV_CLK_MPLL_RP_CPU_NORMAL_0] =
+	    SG_BRANCH("cpu_div0", "cpu_src0", 0, 1, MUX_CLK_RP_CPU_NORMAL),
+	[DIV_CLK_MPLL_AXI_DDR_0] =
+	    SG_BRANCH("axi_div0", "axi_src0", 25, 2, MUX_CLK_AXI_DDR),
 	[DIV_CLK_FPLL_DDR01_1] = SG_RO("ddr01_div1", "ddr01_src1", 28, 5, 1),
 	[DIV_CLK_FPLL_DDR23_1] = SG_RO("ddr23_div1", "ddr23_src1", 30, 5, 1),
-	[DIV_CLK_FPLL_RP_CPU_NORMAL_1] = SG_RO("cpu_div1", "cpu_src1", 1, 5, 1),
+	[DIV_CLK_FPLL_RP_CPU_NORMAL_1] =
+	    SG_BRANCH("cpu_div1", "cpu_src1", 1, 1, MUX_CLK_RP_CPU_NORMAL),
 	[DIV_CLK_FPLL_50M_A53] = SG_DIV("div_50m", "fpll", 2, 8, 20),
 	[DIV_CLK_FPLL_TOP_RP_CMN_DIV2] = SG_RO("div_bus", "cpu_mux", 3, 16, 2),
 	[DIV_CLK_FPLL_UART_500M] = SG_RO("div_uart", "fpll", 4, 7, 2),
@@ -95,7 +101,8 @@ static const struct sgclk_def gen[] = {
 	[DIV_CLK_FPLL_SD] = SG_DIV("div_sd", "fpll", 21, 5, 10),
 	[DIV_CLK_FPLL_TOP_AXI0] = SG_RO("div_axi0", "fpll", 23, 5, 10),
 	[DIV_CLK_FPLL_TOP_AXI_HSPERI] = SG_RO("div_hs", "fpll", 24, 5, 4),
-	[DIV_CLK_FPLL_AXI_DDR_1] = SG_RO("axi_div1", "axi_src1", 26, 5, 1),
+	[DIV_CLK_FPLL_AXI_DDR_1] =
+	    SG_BRANCH("axi_div1", "axi_src1", 26, 1, MUX_CLK_AXI_DDR),
 	[DIV_CLK_FPLL_DIV_TIMER1] = SG_DIV("div_timer1", "div_50m", 6, 16, 1),
 	[DIV_CLK_FPLL_DIV_TIMER2] = SG_DIV("div_timer2", "div_50m", 7, 16, 1),
 	[DIV_CLK_FPLL_DIV_TIMER3] = SG_DIV("div_timer3", "div_50m", 8, 16, 1),
@@ -195,6 +202,16 @@ sgclk_init(struct clknode *clk, device_t dev)
 	return (0);
 }
 
+static uint64_t
+sgclk_div_rate(const struct sgclk_def *d, uint32_t v, uint64_t fin)
+{
+	uint32_t div;
+
+	div = (v & DIV_SELECT) != 0 ?
+	    (v >> DIV_SHIFT) & ((1U << d->bit) - 1) : d->reset_div;
+	return (div != 0 ? howmany(fin, div) : fin);
+}
+
 static int
 sgclk_recalc(struct clknode *clk, uint64_t *freq)
 {
@@ -221,10 +238,7 @@ sgclk_recalc(struct clknode *clk, uint64_t *freq)
 	case DIV:
 	case BRANCH44:
 		v = bus_read_4(cn->sc->regs, d->reg);
-		div = (v & DIV_SELECT) != 0 ?
-		    (v >> DIV_SHIFT) & ((1U << d->bit) - 1) : d->reset_div;
-		if (div != 0)
-			*freq = howmany(*freq, div);
+		*freq = sgclk_div_rate(d, v, *freq);
 		break;
 	default:
 		break;
@@ -393,12 +407,12 @@ sgclk_set_freq(struct clknode *clk, uint64_t fin, uint64_t *fout, int flags,
 	struct sgclk_node *cn = clknode_get_softc(clk);
 	const struct sgclk_def *d = &cn->def;
 	struct sgclk_softc *sc = cn->sc;
-	struct clknode *restore;
+	struct clknode *mux, *restore;
 	uint64_t div, rate;
 	uint32_t v, mask;
 	int error;
 
-	if (d->type == GATE || d->type == MUX44) {
+	if (d->type == GATE || d->type == MUX || d->type == MUX44) {
 		*done = 0;
 		return (0);
 	}
@@ -426,10 +440,14 @@ sgclk_set_freq(struct clknode *clk, uint64_t fin, uint64_t *fout, int flags,
 	*fout = rate;
 	if ((flags & CLK_SET_DRYRUN) != 0)
 		return (0);
+	v = bus_read_4(sc->regs, d->reg);
+	if ((v & DIV_RUN) != 0 && sgclk_div_rate(d, v, fin) == rate)
+		return (0);
 	restore = NULL;
-	if (d->type == BRANCH44) {
-		struct clknode *mux = sc->mux44[cn->id / 2];
-
+	if (d->mux_id != 0) {
+		mux = clknode_find_by_id(sc->dom, d->mux_id);
+		if (mux == NULL)
+			return (ENXIO);
 		if (clknode_get_parent(mux) == clk) {
 			/* Only the fixed input can serve as a safe fallback. */
 			if (clknode_get_parent_idx(mux) == 0)
@@ -814,9 +832,9 @@ EARLY_DRIVER_MODULE(sg44pll, simplebus, sg44pll_driver, 0, 0,
  */
 #define	SG44_PAIR(id, name, reg, div, src, bit)				\
 	[CLK_DIV_ ## id ## _FIXED] = { "div_" name "_fixed", "fpll0",	\
-	    NULL, BRANCH44, (reg) + 4, div, 8 },			\
+	    NULL, BRANCH44, (reg) + 4, div, 8, false, CLK_MUX_ ## id },	\
 	[CLK_DIV_ ## id ## _MAIN] = { "div_" name "_main", src,	\
-	    NULL, BRANCH44, reg, 1, 8 },				\
+	    NULL, BRANCH44, reg, 1, 8, false, CLK_MUX_ ## id },		\
 	[CLK_MUX_ ## id] = { "mux_" name, "div_" name "_fixed",	\
 	    "div_" name "_main", MUX44, CLKSEL, 0, bit }
 
