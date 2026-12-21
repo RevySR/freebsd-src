@@ -30,6 +30,8 @@
  * SUCH DAMAGE.
  */
 
+#include "opt_nvmem.h"
+
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/kernel.h>
@@ -43,6 +45,9 @@
 #include <contrib/libfdt/libfdt.h>
 
 #include <dev/fdt/fdt_common.h>
+#ifdef DEV_NVMEM
+#include <dev/nvmem/nvmem.h>
+#endif
 #include <dev/ofw/ofw_bus.h>
 #include <dev/ofw/ofw_bus_subr.h>
 #include <dev/ofw/openfirm.h>
@@ -618,34 +623,50 @@ fdt_get_chosen_bootargs(char *bootargs, size_t max_size)
 }
 
 /*
- * fdt_ether_get_addr - Get ethernet MAC address using FDT properties.
- * Order:
- *   1. "mac-address"
- *   2. "local-mac-address"
- *   3. Keep pre-initialized value (if valid)
- *   4. random ether_gen_addr() as last resort
+ * Prefer addresses supplied by firmware over the named NVMEM cell.
+ * Reading an NVMEM provider may sleep.  Leave the caller's address
+ * unchanged if no valid unicast address is available.
  */
+int
+fdt_get_macaddr(phandle_t node, uint8_t *addr)
+{
+	static const char * const props[] = {
+		"mac-address", "local-mac-address"
+	};
+	uint8_t mac[ETHER_ADDR_LEN];
+	u_int i;
+#ifdef DEV_NVMEM
+	int error;
+#endif
+
+	if (node <= 0)
+		return (ENXIO);
+	for (i = 0; i < nitems(props); i++) {
+		if (OF_getprop(node, props[i], mac, sizeof(mac)) != sizeof(mac) ||
+		    ETHER_IS_ZERO(mac) || ETHER_IS_MULTICAST(mac))
+			continue;
+		memcpy(addr, mac, sizeof(mac));
+		return (0);
+	}
+#ifdef DEV_NVMEM
+	error = nvmem_read_cell_by_name(node, "mac-address", mac, sizeof(mac));
+	if (error != 0)
+		return (error);
+	if (ETHER_IS_ZERO(mac) || ETHER_IS_MULTICAST(mac))
+		return (EINVAL);
+	memcpy(addr, mac, sizeof(mac));
+	return (0);
+#else
+	return (ENOENT);
+#endif
+}
+
 void
 fdt_ether_get_addr(phandle_t node, struct ifnet *ifp, uint8_t *eaddr)
 {
-	uint8_t tmp[ETHER_ADDR_LEN];
-	int len;
 
-	/* Firstly try "mac-address" */
-	len = OF_getprop(node, "mac-address", tmp, sizeof(tmp));
-	if (len == ETHER_ADDR_LEN && !ETHER_IS_ZERO(tmp) &&
-	    !ETHER_IS_MULTICAST(tmp)) {
-		bcopy(tmp, eaddr, ETHER_ADDR_LEN);
+	if (fdt_get_macaddr(node, eaddr) == 0)
 		return;
-	}
-
-	/* Next use  "local-mac-address" */
-	len = OF_getprop(node, "local-mac-address", tmp, sizeof(tmp));
-	if (len == ETHER_ADDR_LEN && !ETHER_IS_ZERO(tmp) &&
-	    !ETHER_IS_MULTICAST(tmp)) {
-		bcopy(tmp, eaddr, ETHER_ADDR_LEN);
-		return;
-	}
 
 	/* Next use existing one if set */
 	if (!ETHER_IS_ZERO(eaddr) && !ETHER_IS_MULTICAST(eaddr))

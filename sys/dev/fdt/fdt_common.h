@@ -80,6 +80,7 @@ int fdt_foreach_mem_region(fdt_mem_region_cb, void *);
 int fdt_foreach_reserved_mem(fdt_mem_region_cb, void *);
 int fdt_foreach_reserved_region(fdt_mem_region_cb, void *);
 int fdt_foreach_memreserve(const void *, fdt_mem_region_cb, void *);
+int fdt_get_macaddr(phandle_t, uint8_t *);
 int fdt_get_phyaddr(phandle_t, device_t, int *, void **);
 int fdt_get_range(phandle_t, int, u_long *, u_long *);
 int fdt_immr_addr(vm_offset_t);
