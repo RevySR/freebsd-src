@@ -109,6 +109,19 @@ k3_ccu_unit(device_t dev)
 #define	APBC_SSP_BCLK_SHIFT	3
 #define	APBC_SSPA5_CLK_RST	0x164
 #define	APMU_UFS_CLK_RES_CTRL	0x268
+#define	APMU_CSI_CCIC2_CTRL	0x024
+#define	APMU_ISP_CTRL		0x038
+#define	APMU_CCIC_CTRL		0x050
+#define	APMU_ISIM_VCLK_CTRL	0x3f8
+#define	APMU_ISIM_STRIDE	8
+#define	APMU_ISIM_PORTS		4
+#define	APMU_ESPI_CLK_CTRL	0x240
+#define	APMU_ESPI_INTERNAL	(1U << 7)
+#define	APMU_ESPI_SCLK_GATE	(1U << 3)
+#define	APMU_TOP_DCLK_CTRL	0x158
+#define	APMU_UCIE_CTRL		0x11c
+#define	APMU_RCPU_CLK_CTRL	0x14c
+#define	APMU_D1P_GATE_CTRL	0x040
 #define	APMU_CCI550_CLK_CTRL	0x300
 #define	APMU_CPU_C0_CLK_CTRL	0x38c
 #define	APMU_CPU_C1_CLK_CTRL	0x390
@@ -128,6 +141,7 @@ k3_ccu_unit(device_t dev)
 #define	APMU_AES_CLK_RES_CTRL	0x68
 #define	APMU_AES_WTM_RESET_N	(1U << 4)
 #define	APMU_DTC_CLK_RES_CTRL	0x0ac
+#define	APMU_VPU_CLK_RES_CTRL	0x0a4
 #define	APMU_PMUA_MC_CTRL	0x0e8
 #define	K3_CLOCK_NAME_SIZE	32
 #define	K3_PLL1_REG		0x104
@@ -938,6 +952,200 @@ k3_core_clocks(struct k3_ccu *sc)
 }
 
 static void
+k3_bus_clocks(struct k3_ccu *sc)
+{
+	static const struct {
+		const char *name, *parent;
+		u_int bit;
+	} d1p[] = {
+		{ "k3_d1p_1228m", "k3_1228m", 31 },
+		{ "k3_d1p_819m", "k3_819m", 30 },
+		{ "k3_d1p_614m", "k3_614m", 29 },
+		{ "k3_d1p_491m", "k3_491m", 28 },
+		{ "k3_d1p_409m", "k3_409m", 27 },
+		{ "k3_d1p_307m", "k3_307m", 26 },
+		{ "k3_d1p_245m", "k3_245m", 22 }
+	};
+	static const char *top[] = {
+		"k3_307m", "k3_409m", "k3_pll3_d4", "k3_pll6_d5",
+		"k3_pll7_d4", "k3_pll6_d4", "k3_pll7_d3", "k3_pll6_d3"
+	};
+	static const char *ucie[] = {
+		"k3_307m", "k3_409m", "k3_pll3_d4", "k3_pll6_d5",
+		"k3_pll7_d4", "k3_pll6_d4"
+	};
+	static const char *rcpu[] = {
+		"k3_pll1_audio", "k3_307m", "k3_491m", "k3_409m"
+	};
+	struct k3_clk c;
+	u_int i, idx;
+
+	for (i = 0; i < nitems(d1p); i++)
+		k3_clock(sc, CLK_APMU_D1P_1228P8 + i, d1p[i].name,
+		    d1p[i].parent, GATE(APMU_D1P_GATE_CTRL, d1p[i].bit), 0);
+
+	c = GATE(APMU_TOP_DCLK_CTRL, 1);
+	c.mux_shift = 2;
+	c.mux_mask = 7;
+	c.div_shift = 5;
+	c.div_width = 3;
+	c.fc = 1U << 8;
+	k3_clock_register(sc, CLK_APMU_TOP_DCLK, "k3_top_dclk", top,
+	    nitems(top), c, KEEP);
+	c = GATE(APMU_UCIE_CTRL, 0);
+	c.mux_shift = 4;
+	c.mux_mask = 7;
+	idx = (SYSCON_READ_4(sc->syscon.syscon, c.reg) >> c.mux_shift) &
+	    c.mux_mask;
+	if (idx < nitems(ucie))
+		k3_clock_register(sc, CLK_APMU_UCIE, "k3_ucie", ucie,
+		    nitems(ucie), c, 0);
+	k3_clock(sc, CLK_APMU_UCIE_SBCLK, "k3_ucie_sb", "k3_axi",
+	    GATE(APMU_UCIE_CTRL, 8), 0);
+	c = GATE(APMU_RCPU_CLK_CTRL, 12);
+	c.mux_shift = 7;
+	c.mux_mask = 7;
+	c.div_shift = 4;
+	c.div_width = 3;
+	c.fc = 1U << 15;
+	idx = (SYSCON_READ_4(sc->syscon.syscon, c.reg) >> c.mux_shift) &
+	    c.mux_mask;
+	if (idx < nitems(rcpu))
+		k3_clock_register(sc, CLK_APMU_RCPU, "k3_rcpu", rcpu,
+		    nitems(rcpu), c, KEEP);
+}
+
+static void
+k3_espi_clocks(struct k3_ccu *sc)
+{
+	static const char *sources[] = {
+		"k3_pll2_20m", "k3_pll2_25m", "k3_pll2_33m",
+		"k3_pll2_50m", "k3_pll2_66m"
+	};
+	const char *parents[] = { NULL, "k3_espi_src" };
+	struct k3_clk c;
+	clk_t ext;
+	uint32_t v;
+	int index;
+
+	k3_clock(sc, CLK_APMU_ESPI_MCLK, "k3_espi_bus", "k3_axi",
+	    GATE(APMU_ESPI_CLK_CTRL, 1), 0);
+	c = (struct k3_clk){ .reg = APMU_ESPI_CLK_CTRL,
+	    .mux_shift = 4, .mux_mask = 7,
+	    .busy_mask = APMU_ESPI_INTERNAL | APMU_ESPI_SCLK_GATE };
+	v = SYSCON_READ_4(sc->syscon.syscon, c.reg);
+	index = (v >> c.mux_shift) & c.mux_mask;
+	if (index < nitems(sources))
+		k3_clock_register(sc, CLK_APMU_ESPI_SCLK_SRC, "k3_espi_src",
+		    sources, nitems(sources), c, 0);
+	else
+		parents[1] = NULL;
+
+	/* The external serial clock is optional and has no fixed rate. */
+	ext = NULL;
+	if (ofw_bus_find_string_index(ofw_bus_get_node(sc->syscon.dev),
+	    "clock-names", "external_clk", &index) == 0 &&
+	    clk_get_by_ofw_index(sc->syscon.dev, 0, index, &ext) == 0)
+		parents[0] = clk_get_name(ext);
+	if (parents[(v & APMU_ESPI_INTERNAL) != 0] != NULL) {
+		c = (struct k3_clk){ .reg = APMU_ESPI_CLK_CTRL,
+		    .gate = APMU_ESPI_SCLK_GATE };
+		c.mux_shift = 7;
+		c.mux_mask = 1;
+		k3_clock_register(sc, CLK_APMU_ESPI_SCLK, "k3_espi", parents,
+		    nitems(parents), c, 0);
+	}
+	if (ext != NULL)
+		clk_release(ext);
+}
+
+static void
+k3_camera_clocks(struct k3_ccu *sc)
+{
+	static const char *phy[] = { "k3_102m", "k3_51m_ap" };
+	static const char *csi[] = {
+		"k3_491m", "k3_409m", "k3_614m", "k3_819m",
+		"k3_pll2_d2", "k3_pll2_d3", "k3_pll2_d4", "k3_1228m"
+	};
+	static const char *isp[] = {
+		"k3_409m", "k3_491m", "k3_614m", "k3_245m"
+	};
+	static const char *sc2[] = {
+		"k3_307m", "k3_614m", "k3_491m", "k3_pll2_d4"
+	};
+	static const char *sensor[] = {
+		"k3_cam_src1", "k3_cam_src2", "k3_cam_src3", "k3_cam_src4"
+	};
+	struct k3_clk c;
+	char name[K3_CLOCK_NAME_SIZE];
+	u_int i, shift;
+
+	c = GATE(APMU_CCIC_CTRL, 5);
+	c.mux_shift = 7;
+	c.mux_mask = 1;
+	k3_clock_register(sc, CLK_APMU_CCIC1PHY, "k3_ccic1phy", phy,
+	    nitems(phy), c, 0);
+	c.reg = APMU_CSI_CCIC2_CTRL;
+	k3_clock_register(sc, CLK_APMU_CCIC2PHY, "k3_ccic2phy", phy,
+	    nitems(phy), c, 0);
+	c.gate = 1U << 30;
+	c.mux_shift = 31;
+	k3_clock_register(sc, CLK_APMU_CCIC3PHY, "k3_ccic3phy", phy,
+	    nitems(phy), c, 0);
+
+	c = GATE(APMU_CSI_CCIC2_CTRL, 4);
+	c.div_shift = 20;
+	c.div_width = 3;
+	c.fc = 1U << 15;
+	c.mux_shift = 16;
+	c.mux_mask = 7;
+	k3_clock_register(sc, CLK_APMU_CSI, "k3_csi", csi, nitems(csi), c, 0);
+	/* CCIC's two-bit selector can only reach the first four CSI inputs. */
+	c = GATE(APMU_CCIC_CTRL, 4);
+	c.div_shift = 18;
+	c.div_width = 3;
+	c.fc = 1U << 15;
+	c.mux_shift = 23;
+	c.mux_mask = 3;
+	k3_clock_register(sc, CLK_APMU_CCIC_4X, "k3_ccic_4x", csi,
+	    c.mux_mask + 1, c, 0);
+	c = GATE(APMU_CCIC_CTRL, 3);
+	c.div_shift = 10;
+	c.div_width = 3;
+	c.fc = 1U << 16;
+	c.mux_shift = 8;
+	c.mux_mask = 3;
+	k3_clock_register(sc, CLK_APMU_SC2_HCLK, "k3_sc2_hclk", sc2,
+	    nitems(sc2), c, 0);
+	c = GATE(APMU_ISP_CTRL, 17);
+	c.div_shift = 18;
+	c.div_width = 3;
+	c.fc = 1U << 23;
+	c.mux_shift = 21;
+	c.mux_mask = 3;
+	k3_clock_register(sc, CLK_APMU_ISP_BUS, "k3_isp_bus", isp,
+	    nitems(isp), c, 0);
+
+	k3_clock(sc, CLK_APMU_CAM_SRC1, sensor[0], "k3_409m", FACTOR(1, 15), 0);
+	k3_clock(sc, CLK_APMU_CAM_SRC2, sensor[1], "k3_pll2_d5",
+	    FACTOR(1, 25), 0);
+	k3_clock(sc, CLK_APMU_CAM_SRC3, sensor[2], "k3_pll2_d6",
+	    FACTOR(1, 20), 0);
+	k3_clock(sc, CLK_APMU_CAM_SRC4, sensor[3], "k3_409m", FACTOR(1, 16), 0);
+	for (i = 0; i < APMU_ISIM_PORTS; i++) {
+		shift = i * APMU_ISIM_STRIDE;
+		c = GATE(APMU_ISIM_VCLK_CTRL, shift);
+		c.mux_shift = shift + 1;
+		c.mux_mask = 3;
+		c.div_shift = shift + 3;
+		c.div_width = 4;
+		snprintf(name, sizeof(name), "k3_isim%u", i);
+		k3_clock_register(sc, CLK_APMU_ISIM_VCLK0 + i, name,
+		    sensor, nitems(sensor), c, 0);
+	}
+}
+
+static void
 k3_apmu(struct k3_ccu *sc, const char *osc)
 {
 	static const uint16_t pcie[] = {
@@ -969,6 +1177,10 @@ k3_apmu(struct k3_ccu *sc, const char *osc)
 		{ APMU_SDH1_CLK_RES_CTRL, sd01 },
 		{ APMU_SDH2_CLK_RES_CTRL, sd2 },
 	};
+	static const char *video[] = {
+		"k3_614m", "k3_491m", "k3_819m", "k3_409m",
+		"k3_1228m", "k3_pll2_d3", "k3_pll2_d4", "k3_pll2_d5"
+	};
 	struct k3_clk c;
 	char name[K3_CLOCK_NAME_SIZE];
 	u_int i, reg, idx, offset;
@@ -981,6 +1193,9 @@ k3_apmu(struct k3_ccu *sc, const char *osc)
 	k3_clock_register(sc, CLK_APMU_AXICLK, "k3_axi", axi, nitems(axi),
 	    c, 0);
 	k3_core_clocks(sc);
+	k3_camera_clocks(sc);
+	k3_espi_clocks(sc);
+	k3_bus_clocks(sc);
 	for (i = 0; i < nitems(pcie); i++) {
 		reg = pcie[i];
 		snprintf(name, sizeof(name), "k3_pcie%u_dbi", i);
@@ -1088,6 +1303,20 @@ k3_apmu(struct k3_ccu *sc, const char *osc)
 		k3_clock(sc, CLK_APMU_EMAC0_RGMII_TX + offset, name, "k3_125m",
 		    GATE(reg, 8), 0);
 	}
+	/* The VPU and GPU selectors have the same input order. */
+	c = GATE(APMU_VPU_CLK_RES_CTRL, 3);
+	c.mux_shift = 10;
+	c.mux_mask = 7;
+	c.div_shift = 13;
+	c.div_width = 3;
+	c.fc = 1U << 21;
+	k3_clock_register(sc, CLK_APMU_VPU, "k3_vpu", video,
+	    nitems(video), c, 0);
+	idx = SOURCE(0xcc, 18, 7);
+	c = GATE(0xcc, 4);
+	c.div_shift = 12;
+	c.div_width = 3;
+	k3_clock(sc, CLK_APMU_GPU, "k3_gpu", video[idx], c, 0);
 #undef SOURCE
 }
 
