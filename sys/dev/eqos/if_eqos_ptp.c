@@ -47,7 +47,15 @@ struct eqos_ptp {
 #define	EQOS_PTP_CMD_POLLS	10000
 #define	EQOS_PTP_CMD_POLL_US	10
 #define	EQOS_PTP_RX_POLLS	10
+#define	EQOS_PTP_READ_TRIES	3
 #define	PTP_BASE	(GMAC_TCR_TSENA | GMAC_TCR_TSCFUPDT | GMAC_TCR_TSCTRLSSR)
+
+/* System and MAC times in nanoseconds, in sampling order. */
+struct eqos_ptp_sample {
+	uint64_t	before;
+	uint64_t	mac;
+	uint64_t	after;
+};
 
 /*
  * In fine update mode the accumulator advances by the addend on each
@@ -126,31 +134,59 @@ eqos_ptp_set(struct eqos_softc *sc, uint64_t ns, bool step, bool subtract)
 	return (eqos_ptp_command(sc, step ? GMAC_TCR_TSUPDT : GMAC_TCR_TSINIT));
 }
 
+static inline void
+eqos_ptp_system_time(clockid_t id, struct bintime *bt)
+{
+
+	if (id == CLOCK_REALTIME)
+		bintime(bt);
+	else
+		binuptime(bt);
+}
+
 static int
-eqos_ptp_snapshot(struct eqos_softc *sc, uint64_t *clock, uint64_t *uptime)
+eqos_ptp_sample_clocks(struct eqos_softc *sc, clockid_t id,
+    struct eqos_ptp_sample *sample)
 {
 	struct bintime before, after;
 	uint32_t s, ns;
 	int i;
 
-	/* Retry if the seconds rolled over during the subsecond read. */
-	for (i = 0; i < 3; i++) {
+	/* Bracket only the subsecond read and retry on a seconds rollover. */
+	for (i = 0; i < EQOS_PTP_READ_TRIES; i++) {
 		s = RD4(sc, GMAC_MAC_SYSTEM_TIME_SECS);
-		binuptime(&before);
+		eqos_ptp_system_time(id, &before);
+		bus_barrier(sc->res[EQOS_RES_MEM], GMAC_MAC_SYSTEM_TIME_NS,
+		    sizeof(ns), BUS_SPACE_BARRIER_READ);
 		ns = RD4(sc, GMAC_MAC_SYSTEM_TIME_NS);
-		binuptime(&after);
+		bus_barrier(sc->res[EQOS_RES_MEM], GMAC_MAC_SYSTEM_TIME_NS,
+		    sizeof(ns), BUS_SPACE_BARRIER_READ);
+		eqos_ptp_system_time(id, &after);
 		if (s != RD4(sc, GMAC_MAC_SYSTEM_TIME_SECS))
 			continue;
 		if (ns >= EQOS_NSEC)
 			return (EIO);
-		*clock = s * EQOS_NSEC + ns;
-		if (uptime != NULL) {
-			*uptime = bintime2ns(&before);
-			*uptime += (bintime2ns(&after) - *uptime) / 2;
-		}
+		sample->before = bintime2ns(&before);
+		sample->mac = s * EQOS_NSEC + ns;
+		sample->after = bintime2ns(&after);
 		return (0);
 	}
 	return (EAGAIN);
+}
+
+static int
+eqos_ptp_snapshot(struct eqos_softc *sc, uint64_t *clock, uint64_t *uptime)
+{
+	struct eqos_ptp_sample sample;
+	int error;
+
+	error = eqos_ptp_sample_clocks(sc, CLOCK_MONOTONIC, &sample);
+	if (error != 0)
+		return (error);
+	*clock = sample.mac;
+	if (uptime != NULL)
+		*uptime = sample.before + (sample.after - sample.before) / 2;
+	return (0);
 }
 
 /*
@@ -178,6 +214,22 @@ eqos_ptp_uptime(struct eqos_softc *sc, uint32_t sec, uint32_t nsec,
 		return (false);
 	*stamp = uptime - age;
 	return (true);
+}
+
+static int
+eqos_ptp_cross_timestamp_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct eqos_softc *sc = arg1;
+	struct eqos_ptp_sample sample;
+	int error;
+
+	EQOS_LOCK(sc);
+	error = sc->ptp->running ? eqos_ptp_sample_clocks(sc, arg2, &sample) :
+	    ENETDOWN;
+	EQOS_UNLOCK(sc);
+	if (error != 0)
+		return (error);
+	return (SYSCTL_OUT(req, &sample, sizeof(sample)));
 }
 
 static int
@@ -401,6 +453,7 @@ void
 eqos_ptp_attach(struct eqos_softc *sc)
 {
 	struct sysctl_ctx_list *ctx;
+	struct sysctl_oid *node;
 	struct sysctl_oid_list *tree;
 	uint32_t inc, addend;
 
@@ -432,6 +485,16 @@ eqos_ptp_attach(struct eqos_softc *sc)
 	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "ptp_time",
 	    CTLTYPE_U64 | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
 	    eqos_ptp_time_sysctl, "QU", "PTP clock time in nanoseconds");
+	node = SYSCTL_ADD_NODE(ctx, tree, OID_AUTO, "ptp_cross_timestamp",
+	    CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, "System and MAC clock samples");
+	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(node), OID_AUTO, "monotonic",
+	    CTLTYPE_U64 | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, CLOCK_MONOTONIC,
+	    eqos_ptp_cross_timestamp_sysctl, "QU",
+	    "Monotonic time before, MAC time, monotonic time after (ns)");
+	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(node), OID_AUTO, "realtime",
+	    CTLTYPE_U64 | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, CLOCK_REALTIME,
+	    eqos_ptp_cross_timestamp_sysctl, "QU",
+	    "Real time before, MAC time, real time after (ns)");
 	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "ptp_adjust",
 	    CTLTYPE_S64 | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
 	    eqos_ptp_adjust_sysctl, "Q", "Step PTP clock by nanoseconds");

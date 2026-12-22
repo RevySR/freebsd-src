@@ -2,7 +2,7 @@
 .\"
 .\" Copyright (c) 2026 Han Gao <gaohan@iscas.ac.cn>
 .\"
-.Dd December 21, 2026
+.Dd December 22, 2026
 .Dt EQOS 4
 .Os
 .Sh NAME
@@ -74,6 +74,21 @@ Reference clock frequency in Hz.
 .It Va ptp_time
 Read or set the MAC clock in nanoseconds since the Unix epoch.
 The hardware seconds field is 32 bits wide.
+.It Va ptp_cross_timestamp.monotonic
+Read three unsigned 64-bit values in nanoseconds.
+The first and last values are readings of
+.Dv CLOCK_MONOTONIC
+immediately before and after the driver samples the MAC clock.
+The middle value is the MAC time in the same units as
+.Va ptp_time .
+Use the midpoint of the two system readings to estimate the offset
+between the clocks.
+When comparing several samples, prefer the shortest interval.
+.It Va ptp_cross_timestamp.realtime
+Read the same three values using
+.Dv CLOCK_REALTIME
+for the system readings.
+Discard samples that span a system clock step.
 .It Va ptp_adjust
 Write a signed number of nanoseconds to step the MAC clock.
 Reading this variable returns zero.
@@ -116,6 +131,7 @@ sysctl dev.eqos.0.tx_timestamp_bpf=1
 Inspect the clock and timestamp counters.
 .Bd -literal -offset indent
 sysctl dev.eqos.0.ptp_time
+sysctl dev.eqos.0.ptp_cross_timestamp.monotonic
 sysctl dev.eqos.0.rx_timestamps dev.eqos.0.tx_timestamps
 .Ed
 .Pp
