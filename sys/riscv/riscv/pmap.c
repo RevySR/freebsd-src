@@ -1001,9 +1001,6 @@ pmap_bootstrap(vm_paddr_t kernstart, vm_size_t kernlen)
 		pmap_store(&pte[i], L3_PTE(pa + ptoa(i), PTE_KERN |
 		    pmap_memattr_bits(VM_MEMATTR_DEFAULT)));
 
-	/* Now, it can be initialized. */
-	dpcpu_init((void *)dpcpu, 0);
-
 	/* Allocate memory for the msgbuf, e.g. for /sbin/dmesg */
 	reserve_space(msgbufpv, pa, round_page(msgbufsize));
 	msgbufp = (void *)msgbufpv;
@@ -1016,6 +1013,10 @@ pmap_bootstrap(vm_paddr_t kernstart, vm_size_t kernlen)
 		    pmap_memattr_bits(VM_MEMATTR_DEFAULT)));
 
 #undef	reserve_space
+
+	/* Make both mappings visible before their first use. */
+	sfence_vma();
+	dpcpu_init((void *)dpcpu, 0);
 
 	/* Mark the bounds of our available virtual address space */
 	virtual_avail = kernel_vm_end = freeva;
