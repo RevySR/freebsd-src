@@ -7,6 +7,7 @@
 #include <sys/param.h>
 #include <sys/bus.h>
 #include <sys/kernel.h>
+#include <sys/rman.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
 #include <sys/taskqueue.h>
@@ -35,6 +36,22 @@
 #include "opt_mmccam.h"
 #include "opt_soc.h"
 
+#define	K1_LEGACY_CTRL		0x10c
+#define	 K1_GEN_PAD_CLK_ON	(1U << 6)
+#define	K1_MMC_CTRL		0x114
+#define	 K1_MMC_HS400		(1U << 9)
+#define	 K1_MMC_HS200		(1U << 10)
+#define	 K1_MMC_CARD_MODE	(1U << 12)
+#define	K1_TX_CFG		0x11c
+#define	 K1_TX_INT_CLK_SEL	(1U << 30)
+#define	K1_PHY_CTRL		0x160
+#define	 K1_PHY_FUNC_EN		(1U << 0)
+#define	 K1_PHY_PLL_LOCK	(1U << 1)
+#define	K1_PHY_PADCFG		0x178
+#define	 K1_PHY_DRIVE_MASK	0x7U
+#define	 K1_PHY_DRIVE_DEFAULT	0x4U
+#define	 K1_RX_BIAS_CTRL	(1U << 5)
+
 static struct ofw_compat_data compat_data[] = {
 	{ "spacemit,k1-sdhci", 1 },
 	{ NULL, 0 }
@@ -50,15 +67,48 @@ sdhci_fdt_spacemit_probe(device_t dev)
 	if (ofw_bus_search_compatible(dev, compat_data)->ocd_data == 0)
 		return (ENXIO);
 
-	if (ofw_bus_has_prop(dev, "no-sd")) {
-		/* XXX: only attach to the SD card for now. */
-		device_printf(dev, "MMC and SDIO aren't supported yet\n");
+	if (ofw_bus_has_prop(dev, "no-sd") &&
+	    (!ofw_bus_has_prop(dev, "non-removable") ||
+	    ofw_bus_has_prop(dev, "no-mmc")))
 		return (ENXIO);
-	}
 
 	device_set_desc(dev, "SpacemiT K1 SDHCI controller");
 
 	return (BUS_PROBE_DEFAULT);
+}
+
+static void
+sdhci_fdt_spacemit_reset(device_t dev, struct sdhci_slot *slot, uint8_t mask)
+{
+	struct sdhci_fdt_softc *sc;
+	struct resource *res;
+	uint32_t val;
+
+	sdhci_generic_reset(dev, slot, mask);
+	if ((mask & SDHCI_RESET_ALL) == 0)
+		return;
+	sc = device_get_softc(dev);
+	res = sc->mem_res[slot->num];
+	if ((bus_read_1(res, SDHCI_SOFTWARE_RESET) & mask) != 0)
+		return;
+
+	/* Restore the eMMC PHY and legacy timing after a full reset. */
+	if ((slot->opt & SDHCI_SLOT_EMBEDDED) != 0) {
+		val = bus_read_4(res, K1_PHY_CTRL);
+		bus_write_4(res, K1_PHY_CTRL, val | K1_PHY_FUNC_EN |
+		    K1_PHY_PLL_LOCK);
+		val = bus_read_4(res, K1_PHY_PADCFG);
+		val &= ~K1_PHY_DRIVE_MASK;
+		bus_write_4(res, K1_PHY_PADCFG, val | K1_PHY_DRIVE_DEFAULT |
+		    K1_RX_BIAS_CTRL);
+		val = bus_read_4(res, K1_MMC_CTRL);
+		val &= ~(K1_MMC_HS200 | K1_MMC_HS400);
+		bus_write_4(res, K1_MMC_CTRL, val | K1_MMC_CARD_MODE);
+	}
+	val = bus_read_4(res, K1_TX_CFG);
+	bus_write_4(res, K1_TX_CFG, val | K1_TX_INT_CLK_SEL);
+	val = bus_read_4(res, K1_LEGACY_CTRL);
+	bus_write_4(res, K1_LEGACY_CTRL, val | K1_GEN_PAD_CLK_ON);
 }
 
 static void
@@ -118,6 +168,16 @@ sdhci_fdt_spacemit_attach(device_t dev)
 	OF_getencprop(ofw_bus_get_node(dev), "max-frequency",
 	    &slot->host_max_clk, sizeof(slot->host_max_clk));
 	slot->opt |= SDHCI_MAX_CLK_FIXED;
+	if (ofw_bus_has_prop(dev, "no-sd")) {
+		/* eMMC has no mechanical write-protect switch. */
+		sc->wp_disabled = true;
+		slot->opt |= SDHCI_SLOT_EMBEDDED | SDHCI_NON_REMOVABLE;
+		if (slot->host_max_clk == 0 ||
+		    slot->host_max_clk > MMC_TYPE_HS_52_MAX)
+			slot->host_max_clk = MMC_TYPE_HS_52_MAX;
+		sc->quirks |= SDHCI_QUIRK_BROKEN_MMC_HS200 |
+		    SDHCI_QUIRK_WAIT_WHILE_BUSY;
+	}
 
 	error = sdhci_fdt_attach(dev);
 	if (error == 0)
@@ -143,6 +203,7 @@ static device_method_t sdhci_fdt_spacemit_methods[] = {
 	DEVMETHOD(device_probe,		sdhci_fdt_spacemit_probe),
 	DEVMETHOD(device_attach,	sdhci_fdt_spacemit_attach),
 	DEVMETHOD(device_detach,	sdhci_fdt_spacemit_detach),
+	DEVMETHOD(sdhci_reset,		sdhci_fdt_spacemit_reset),
 	DEVMETHOD_END
 };
 extern driver_t sdhci_fdt_driver;
