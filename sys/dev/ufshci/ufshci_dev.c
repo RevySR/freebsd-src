@@ -760,7 +760,6 @@ ufshci_dev_config_write_booster(struct ufshci_controller *ctrlr)
 {
 	struct ufshci_device *dev = &ctrlr->ufs_dev;
 	struct ufshci_unit_descriptor unit_desc;
-	uint32_t extended_ufs_feature_support;
 	uint32_t alloc_units = 0;
 	uint8_t lun, remaining;
 	bool is_life_time_left;
@@ -769,17 +768,20 @@ ufshci_dev_config_write_booster(struct ufshci_controller *ctrlr)
 
 	dev->is_wb_enabled = false;
 	dev->is_wb_flush_enabled = false;
+	dev->wb_buffer_type = 0;
+	dev->wb_user_space_config_option = 0;
+	dev->wb_alloc_units = 0;
+	dev->wb_max_alloc_units = 0;
 	dev->wb_buffer_size_mb = 0;
 	dev->wb_query_index = 0;
-	if (dev->dev_desc.bLength < sizeof(dev->dev_desc))
+	dev->is_wb_supported = dev->dev_desc.bLength >= sizeof(dev->dev_desc) &&
+	    (be32toh(dev->dev_desc.dExtendedUfsFeaturesSupport) &
+	    UFSHCI_DESC_EXT_UFS_FEATURE_WRITE_BOOSTER) != 0;
+	if (!dev->is_wb_supported)
 		return;
-	extended_ufs_feature_support = be32toh(
-	    dev->dev_desc.dExtendedUfsFeaturesSupport);
-	if (!(extended_ufs_feature_support &
-		UFSHCI_DESC_EXT_UFS_FEATURE_WRITE_BOOSTER)) {
-		/* This device does not support Write Booster */
-		return;
-	}
+	if (dev->geo_desc.bLength >= sizeof(dev->geo_desc))
+		dev->wb_max_alloc_units =
+		    be32toh(dev->geo_desc.dWriteBoosterBufferMaxNAllocUnits);
 
 	/* Get WriteBooster buffer parameters */
 	dev->wb_buffer_type = dev->dev_desc.bWriteBoosterBufferType;
@@ -827,6 +829,7 @@ ufshci_dev_config_write_booster(struct ufshci_controller *ctrlr)
 	if (alloc_units == 0)
 		return;
 
+	dev->wb_alloc_units = alloc_units;
 	dev->wb_buffer_size_mb = alloc_units *
 	    dev->geo_desc.bAllocationUnitSize *
 	    (be32toh(dev->geo_desc.dSegmentSize)) /

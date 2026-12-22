@@ -299,9 +299,12 @@ struct ufshci_device {
 	struct ufshci_geometry_descriptor geo_desc;
 
 	/* WriteBooster */
+	bool is_wb_supported;
 	bool is_wb_enabled;
 	bool is_wb_flush_enabled;
 	uint32_t wb_buffer_type;
+	uint32_t wb_alloc_units;
+	uint32_t wb_max_alloc_units;
 	uint32_t wb_buffer_size_mb;
 	uint32_t wb_user_space_config_option;
 	uint8_t wb_query_index;	/* Dedicated LU or zero for a shared buffer. */

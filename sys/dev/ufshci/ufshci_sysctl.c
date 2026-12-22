@@ -247,6 +247,18 @@ ufshci_sysctl_initialize_ctrlr(struct ufshci_controller *ctrlr)
 	    bDeviceLifeTimeEstB),
 	    ufshci_sysctl_health, "CU", "Device lifetime estimate B");
 
+	SYSCTL_ADD_BOOL(ctrlr_ctx, ctrlr_list, OID_AUTO, "wb_supported",
+	    CTLFLAG_RD, &dev->is_wb_supported, 0,
+	    "Device advertises WriteBooster support");
+
+	SYSCTL_ADD_UINT(ctrlr_ctx, ctrlr_list, OID_AUTO, "wb_max_alloc_units",
+	    CTLFLAG_RD, &dev->wb_max_alloc_units, 0,
+	    "Maximum number of WriteBooster allocation units");
+
+	SYSCTL_ADD_UINT(ctrlr_ctx, ctrlr_list, OID_AUTO, "wb_alloc_units",
+	    CTLFLAG_RD, &dev->wb_alloc_units, 0,
+	    "Number of allocation units assigned to the WriteBooster buffer");
+
 	SYSCTL_ADD_BOOL(ctrlr_ctx, ctrlr_list, OID_AUTO, "wb_enabled",
 	    CTLFLAG_RD, &dev->is_wb_enabled, 0, "WriteBooster enable/disable");
 
