@@ -35,6 +35,8 @@
 #define	REMOTE_MAX_LO	0x13
 #define	REMOTE_MIN_HI	0x08
 #define	REMOTE_MIN_LO	0x14
+#define	REMOTE_OFF_HI	0x11
+#define	REMOTE_OFF_LO	0x12
 #define	ENHANCED	0x45
 #define	 LUT_HIGH_RES	(1U << 5)
 #define	 PWM_HIGH_RES	(1U << 4)
@@ -552,11 +554,12 @@ ctf_limit(SYSCTL_HANDLER_ARGS)
 	device_t dev = arg1;
 	struct ctf_softc *sc = device_get_softc(dev);
 	int64_t mc;
-	int error, raw, step, value;
+	int base, error, raw, step, value;
 	uint16_t v;
 	uint8_t enhanced, lo;
 	bool unsigned_format;
 
+	base = CTF_ZERO_MK;
 	step = REMOTE_STEP;
 	unsigned_format = false;
 	sx_xlock(&sc->lock);
@@ -575,6 +578,10 @@ ctf_limit(SYSCTL_HANDLER_ARGS)
 			goto out;
 		unsigned_format = (enhanced & UNSIGNED_HIGH) != 0;
 		break;
+	case REMOTE_OFF_HI:
+		lo = REMOTE_OFF_LO;
+		base = 0;	/* A relative offset in millidegrees Celsius. */
+		break;
 	default:
 		error = EINVAL;
 		goto out;
@@ -583,12 +590,12 @@ ctf_limit(SYSCTL_HANDLER_ARGS)
 	if (error != 0)
 		goto out;
 	v = rounddown2(v, step);
-	value = CTF_ZERO_MK + ctf_millicelsius(unsigned_format ? v : (int16_t)v);
+	value = base + ctf_millicelsius(unsigned_format ? v : (int16_t)v);
 	error = sysctl_handle_int(oidp, &value, 0, req);
 	if (error != 0 || req->newptr == NULL)
 		goto out;
 
-	mc = (int64_t)value - CTF_ZERO_MK;
+	mc = (int64_t)value - base;
 	raw = (mc * (CTF_DEGREE / step) + (mc < 0 ? -500 : 500)) / 1000;
 	if (raw < (unsigned_format ? 0 : INT16_MIN / step) ||
 	    raw > (unsigned_format ? UINT16_MAX : INT16_MAX) / step) {
@@ -661,6 +668,9 @@ ctf_attach(device_t dev)
 	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "remote_min",
 	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, dev, REMOTE_MIN_HI,
 	    ctf_limit, "IK3", "Remote low temperature limit");
+	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "remote_offset",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, dev, REMOTE_OFF_HI,
+	    ctf_limit, "I", "Remote diode offset in millidegrees Celsius");
 	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "pwm",
 	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, dev, PWM_VALUE,
 	    ctf_pwm, "I", "Fan duty cycle (0 to 255), writable in manual mode");
