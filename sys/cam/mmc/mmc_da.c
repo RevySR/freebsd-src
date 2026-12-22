@@ -644,6 +644,7 @@ sddacleanup(struct cam_periph *periph)
 			softc->part[i] = NULL;
 		}
 	}
+	free(softc->mmcdata, M_DEVBUF);
 	free(softc, M_DEVBUF);
 	cam_periph_lock(periph);
 }
