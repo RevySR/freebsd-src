@@ -61,66 +61,88 @@ sdhci_fdt_spacemit_probe(device_t dev)
 	return (BUS_PROBE_DEFAULT);
 }
 
+static void
+sdhci_fdt_spacemit_release(struct sdhci_fdt_softc *sc)
+{
+
+	if (sc->clk_core != NULL)
+		clk_release(sc->clk_core);
+	if (sc->clk_ahb != NULL)
+		clk_release(sc->clk_ahb);
+}
+
 static int
 sdhci_fdt_spacemit_attach(device_t dev)
 {
 	struct sdhci_fdt_softc *sc;
-	clk_t clk_core;
-	hwreset_t rst;
+	struct sdhci_slot *slot;
+	hwreset_array_t resets;
+	uint64_t freq;
+	int error;
 
 	sc = device_get_softc(dev);
 	sc->quirks = SDHCI_QUIRK_PRESET_VALUE_BROKEN |
-		SDHCI_QUIRK_BROKEN_TIMEOUT_VAL;
+	    SDHCI_QUIRK_BROKEN_TIMEOUT_VAL | SDHCI_QUIRK_DATA_TIMEOUT_USES_SDCLK;
 
-	if (clk_get_by_ofw_name(dev, 0, "core", &clk_core)) {
-		device_printf(dev, "cannot get core clock\n");
-		return (ENXIO);
-	}
-	if (clk_get_by_ofw_name(dev, 0, "io", &sc->clk_core)) {
-		device_printf(dev, "cannot get io clock\n");
-		return (ENXIO);
-	}
-	if (hwreset_get_by_ofw_name(dev, 0, "sdh", &rst) != 0) {
-		device_printf(dev, "cannot get device reset\n");
-		return (ENXIO);
-	}
+	error = clk_get_by_ofw_name(dev, 0, "core", &sc->clk_ahb);
+	if (error != 0)
+		return (error);
+	error = clk_get_by_ofw_name(dev, 0, "io", &sc->clk_core);
+	if (error != 0)
+		goto fail;
+	error = clk_enable(sc->clk_ahb);
+	if (error != 0)
+		goto fail;
+	error = clk_enable(sc->clk_core);
+	if (error != 0)
+		goto fail;
 
-	if (hwreset_deassert(rst) != 0) {
-		device_printf(dev, "cannot reset device\n");
-		return (ENXIO);
-	}
-	if (clk_enable(clk_core) != 0) {
-		device_printf(dev, "cannot enable core clock\n");
-		return (ENXIO);
-	}
-	if (clk_enable(sc->clk_core) != 0) {
-		device_printf(dev, "cannot enable io clock\n");
-		return (ENXIO);
-	}
+	error = hwreset_array_get_ofw(dev, 0, &resets);
+	if (error != 0)
+		goto fail;
+	error = hwreset_array_deassert(resets);
+	hwreset_array_release(resets);
+	if (error != 0)
+		goto fail;
 
-	return (sdhci_fdt_attach(dev));
+	/* Let SDHCI divide the input clock without taking the clock lock. */
+	error = clk_get_freq(sc->clk_core, &freq);
+	if (error != 0)
+		goto fail;
+	if (freq == 0 || freq > UINT32_MAX) {
+		error = ERANGE;
+		goto fail;
+	}
+	slot = &sc->slots[0];
+	slot->max_clk = freq;
+	OF_getencprop(ofw_bus_get_node(dev), "max-frequency",
+	    &slot->host_max_clk, sizeof(slot->host_max_clk));
+	slot->opt |= SDHCI_MAX_CLK_FIXED;
+
+	error = sdhci_fdt_attach(dev);
+	if (error == 0)
+		return (0);
+fail:
+	sdhci_fdt_spacemit_release(sc);
+	return (error);
 }
 
 static int
-sdhci_fdt_spacemit_set_clock(device_t dev, struct sdhci_slot *slot, int clock)
+sdhci_fdt_spacemit_detach(device_t dev)
 {
-	struct sdhci_fdt_softc *sc;
-	uint64_t freq;
+	int error;
 
-	sc = device_get_softc(dev);
-
-	clk_set_freq(sc->clk_core, clock, CLK_SET_ROUND_ANY);
-	clk_get_freq(sc->clk_core, &freq);
-
-	return ((int)freq);
+	error = sdhci_fdt_detach(dev);
+	if (error == 0)
+		sdhci_fdt_spacemit_release(device_get_softc(dev));
+	return (error);
 }
 
 static device_method_t sdhci_fdt_spacemit_methods[] = {
 	/* device_if */
 	DEVMETHOD(device_probe,		sdhci_fdt_spacemit_probe),
 	DEVMETHOD(device_attach,	sdhci_fdt_spacemit_attach),
-
-	DEVMETHOD(sdhci_set_clock,	sdhci_fdt_spacemit_set_clock),
+	DEVMETHOD(device_detach,	sdhci_fdt_spacemit_detach),
 	DEVMETHOD_END
 };
 extern driver_t sdhci_fdt_driver;
