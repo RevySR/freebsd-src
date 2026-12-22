@@ -633,6 +633,8 @@ regnode_enable(struct regnode *regnode)
 		rv = REGNODE_ENABLE(regnode, true, &udelay);
 		if (rv != 0) {
 			REGNODE_UNLOCK(regnode);
+			if (regnode->parent != NULL)
+				(void)regnode_disable(regnode->parent);
 			return (rv);
 		}
 		regnode_delay(udelay);
