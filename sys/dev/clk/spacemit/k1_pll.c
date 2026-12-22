@@ -36,7 +36,7 @@
 #include "clkdev_if.h"
 #include "k1_clk.h"
 
-#define K1_PLL1_SW2_CTRL 0x110
+#define K1_PLL1_SW2_CTRL 0x104
 #define K1_PLL2_SW2_CTRL 0x11C
 #define K1_PLL3_SW2_CTRL 0x128
 
