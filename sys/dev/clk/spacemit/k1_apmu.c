@@ -37,6 +37,10 @@
 #define K1_SDH0_CLK_RES_CTRL 0x54
 #define K1_SDH1_CLK_RES_CTRL 0x58
 #define K1_SDH2_CLK_RES_CTRL 0xE0
+#define K1_CPU_C0_CTRL       0x38c
+#define K1_CPU_C1_CTRL       0x390
+#define K1_CPU_FC            (1U << 12)
+#define K1_CPU_HI_MUX        13
 #define K1_PMUA_ACLK_CTRL    0x388
 
 #define K1_USB_CTRL	0x05c
@@ -62,7 +66,21 @@
 	[RESET_PCIE##n##_GLOBAL] = { .reg = K1_PCIE##n##_CTRL,		\
 	    .mask = 1U << 8, .active_high = true }
 
+#define CPU_CLUSTER(n)							\
+	{ K1_CLK_COMMON(cpu_c##n##_hi, CLK_CPU_C##n##_HI,		\
+	      "pll3_d2", "pll3"),					\
+	  .reg = K1_CPU_C##n##_CTRL, .mux_shift = K1_CPU_HI_MUX,	\
+	  .mux_nbits = 1, .read_only = true },				\
+	{ K1_CLK_COMMON(cpu_c##n##_core, CLK_CPU_C##n##_CORE,		\
+	      "pll1_614p4", "pll1_819p2", "pll1_409p6", "pll1_491p52", \
+	      "pll1_1228p8", "pll3_d3", "pll2_d3", "cpu_c" #n "_hi"),	\
+	  .reg = K1_CPU_C##n##_CTRL, .mux_nbits = 3,			\
+	  .fc_mask = K1_CPU_FC, .cpu = true }
+
 static const struct k1_clk_def apmu_clks[] = {
+CPU_CLUSTER(0),
+CPU_CLUSTER(1),
+
 K1_CLK_DIV_MUX(pmua_aclk, CLK_PMUA_ACLK, K1_PMUA_ACLK_CTRL,
 	2, 1, 1, 0, 4,
 	"pll1_245p76", "pll1_307p2"),

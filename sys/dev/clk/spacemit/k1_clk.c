@@ -41,7 +41,8 @@
 #include "clkdev_if.h"
 #include "hwreset_if.h"
 
-#define K1_CLK_FCREQ_NRETRIES 5
+#define K1_CLK_FCREQ_TIMEOUT_US	5000
+#define K1_HZ_PER_MHZ		1000000
 
 #define DEVICE_LOCK(_clk)				\
 	CLKDEV_DEVICE_LOCK(clknode_get_device(_clk))
@@ -258,11 +259,19 @@ k1_clk_find_best_rate(struct clknode *clk, struct k1_clk_def *sc, uint64_t req,
 	p_names = clknode_get_parent_names(clk);
 	for (p_idx = 0; p_idx != clknode_get_parents_num(clk); p_idx++) {
 		p_clk = clknode_find_by_name(p_names[p_idx]);
-		clknode_get_freq(p_clk, &p_freq);
+		if (p_clk == NULL || clknode_get_freq(p_clk, &p_freq) != 0)
+			continue;
 
 		divmax = 1 << sc->div_nbits;
 		for (i = 1; i <= divmax; i++) {
 			candidate_freq = p_freq / i;
+			/* Some CPU OPP rates are specified in whole MHz. */
+			if (sc->cpu && req % K1_HZ_PER_MHZ == 0 &&
+			    candidate_freq / K1_HZ_PER_MHZ == req / K1_HZ_PER_MHZ) {
+				*parentp = p_idx;
+				*divp = i;
+				return (candidate_freq);
+			}
 			if (clk_freq_diff(req, candidate_freq) < best_delta &&
 			    k1_clk_rounding_check(candidate_freq, req, flags)) {
 				best_match = candidate_freq;
@@ -300,12 +309,12 @@ k1_clk_send_fc_req(struct clknode *clk)
 	if (clk_sc->fc_mask == 0)
 		return (0);
 
-	retries = K1_CLK_FCREQ_NRETRIES;
+	retries = K1_CLK_FCREQ_TIMEOUT_US;
 	val = READ4(sc, clk_sc->reg);
 	val |= clk_sc->fc_mask;
 	WRITE4(sc, clk_sc->reg, val);
 	while (retries-- > 0) {
-		DELAY(1000);
+		DELAY(1);
 		val = READ4(sc, clk_sc->reg);
 		if ((val & clk_sc->fc_mask) == 0)
 			break;
@@ -319,11 +328,56 @@ k1_clk_send_fc_req(struct clknode *clk)
 }
 
 static int
+k1_clk_set_mux(struct clknode *clk, int idx)
+{
+	struct k1_clkdev_softc *sc;
+	struct k1_clk_def *def;
+	struct clknode *parent;
+	uint32_t old, mask;
+	int error;
+
+	sc = device_get_softc(clknode_get_device(clk));
+	def = clknode_get_softc(clk);
+	if (def->read_only || def->mux_nbits == 0)
+		return (EOPNOTSUPP);
+
+	/* Keep the source running until both the mux and the FC acknowledge. */
+	parent = NULL;
+	if (def->cpu) {
+		parent = clknode_get_parent(clk);
+		error = clknode_enable(parent);
+		if (error != 0)
+			return (error);
+	}
+
+	mask = ((1U << def->mux_nbits) - 1) << def->mux_shift;
+	DEVICE_LOCK(clk);
+	old = READ4(sc, def->reg);
+	WRITE4(sc, def->reg, (old & ~mask) | (idx << def->mux_shift));
+	error = k1_clk_send_fc_req(clk);
+	if (error != 0) {
+		WRITE4(sc, def->reg, old);
+		(void)k1_clk_send_fc_req(clk);
+	}
+	DEVICE_UNLOCK(clk);
+	if (parent != NULL) {
+		if (error != 0)
+			clknode_disable(parent);
+		else {
+			if (def->held_parent != NULL)
+				clknode_disable(def->held_parent);
+			def->held_parent = parent;
+		}
+	}
+	return (error);
+}
+
+static int
 k1_clk_set_freq(struct clknode *clk, uint64_t fparent, uint64_t *fout,
     int flags, int *stop)
 {
-	uint32_t div_mask, mux_mask;
-	int best_div, best_parent;
+	uint32_t best_div, div_mask;
+	int best_parent;
 	struct k1_clkdev_softc *sc;
 	struct k1_clk_def *clk_sc;
 	uint64_t best_match;
@@ -336,6 +390,10 @@ k1_clk_set_freq(struct clknode *clk, uint64_t fparent, uint64_t *fout,
 	sc = device_get_softc(clknode_get_device(clk));
 	clk_sc = clknode_get_softc(clk);
 
+	if (clk_sc->read_only) {
+		*stop = 1;
+		return (fparent == *fout ? 0 : ERANGE);
+	}
 	best_match = k1_clk_find_best_rate(clk, clk_sc, *fout, flags,
 	    &best_parent, &best_div);
 	*stop = 1;
@@ -358,23 +416,6 @@ k1_clk_set_freq(struct clknode *clk, uint64_t fparent, uint64_t *fout,
 	}
 
 	DEVICE_LOCK(clk);
-	if (reparent) {
-		mux_mask = (1 << clk_sc->mux_nbits) - 1;
-		mux_mask <<= clk_sc->mux_shift;
-		val = READ4(sc, clk_sc->reg);
-		val &= ~mux_mask;
-		val |= (best_parent << clk_sc->mux_shift);
-		WRITE4(sc, clk_sc->reg, val);
-
-		if (k1_clk_send_fc_req(clk) != 0) {
-			device_printf(dev,
-			    "%s: failed mux frequency change request for '%s'\n",
-			    __func__, clk_sc->clkdef.name);
-			DEVICE_UNLOCK(clk);
-			return (ENXIO);
-		}
-	}
-
 	if (clk_sc->div_nbits != 0) {
 		div_mask = (1 << clk_sc->div_nbits) - 1;
 		val = READ4(sc, clk_sc->reg);
@@ -425,6 +466,7 @@ k1_clk_init(struct clknode *clk, device_t dev)
 
 static clknode_method_t k1_clknode_methods[] = {
 	CLKNODEMETHOD(clknode_init,		k1_clk_init),
+	CLKNODEMETHOD(clknode_set_mux,		k1_clk_set_mux),
 	CLKNODEMETHOD(clknode_recalc_freq,	k1_clk_recalc_freq),
 	CLKNODEMETHOD(clknode_set_gate,		k1_clk_set_gate),
 	CLKNODEMETHOD(clknode_set_freq,		k1_clk_set_freq),

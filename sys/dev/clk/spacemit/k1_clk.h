@@ -109,6 +109,9 @@ struct k1_clk_def {
 	uint32_t gate_mask; /* Gate bit. */
 	uint32_t mux_nbits; /* Multiplexer offset. */
 	uint32_t mux_shift;
+	bool read_only;
+	bool cpu;
+	struct clknode *held_parent;
 	uint32_t fc_mask; /* Frequency change request bit. */
 };
 
