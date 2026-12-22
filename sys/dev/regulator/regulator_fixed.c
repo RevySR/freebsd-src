@@ -35,6 +35,7 @@
 #include <sys/kobj.h>
 #include <sys/module.h>
 #include <sys/mutex.h>
+#include <sys/sx.h>
 
 #ifdef FDT
 #include <dev/fdt/fdt_common.h>
@@ -53,6 +54,7 @@ MALLOC_DEFINE(M_FIXEDREGULATOR, "fixedregulator", "Fixed regulator");
 /* GPIO list for shared pins. */
 typedef TAILQ_HEAD(gpio_list, gpio_entry) gpio_list_t;
 struct gpio_entry {
+	struct sx		lock;
 	TAILQ_ENTRY(gpio_entry)	link;
 	struct gpiobus_pin	gpio_pin;
 	int 			use_cnt;
@@ -66,6 +68,7 @@ MTX_SYSINIT(gpio_list_lock, &gpio_list_mtx, "Regulator GPIO lock", MTX_DEF);
 struct regnode_fixed_sc {
 	struct regnode_std_param *param;
 	bool			gpio_open_drain;
+	bool			enabled;
 	struct gpio_entry	*gpio_entry;
 };
 
@@ -73,7 +76,6 @@ static int regnode_fixed_init(struct regnode *regnode);
 static int regnode_fixed_enable(struct regnode *regnode, bool enable,
     int *udelay);
 static int regnode_fixed_status(struct regnode *regnode, int *status);
-static int regnode_fixed_stop(struct regnode *regnode, int *udelay);
 static int regnode_fixed_get_voltage(struct regnode *regnode, int *uvolt);
 
 static regnode_method_t regnode_fixed_methods[] = {
@@ -81,7 +83,6 @@ static regnode_method_t regnode_fixed_methods[] = {
 	REGNODEMETHOD(regnode_init,		regnode_fixed_init),
 	REGNODEMETHOD(regnode_enable,		regnode_fixed_enable),
 	REGNODEMETHOD(regnode_status,		regnode_fixed_status),
-	REGNODEMETHOD(regnode_stop,		regnode_fixed_stop),
 	REGNODEMETHOD(regnode_get_voltage,	regnode_fixed_get_voltage),
 	REGNODEMETHOD(regnode_check_voltage,	regnode_method_check_voltage),
 	REGNODEMETHOD_END
@@ -126,6 +127,7 @@ regnode_get_gpio_entry(struct gpiobus_pin *gpio_pin)
 		return (NULL);
 	}
 	/* Everything is OK, build new entry and insert it to list. */
+	sx_init(&entry->lock, "Regulator GPIO");
 	entry->gpio_pin = *gpio_pin;
 	entry->use_cnt = 1;
 	TAILQ_INSERT_TAIL(&gpio_list, entry, link);
@@ -157,100 +159,62 @@ regnode_fixed_init(struct regnode *regnode)
 	flags = GPIO_PIN_OUTPUT;
 	if (sc->gpio_open_drain)
 		flags |= GPIO_PIN_OPENDRAIN;
+	sx_xlock(&sc->gpio_entry->lock);
 	if (sc->param->boot_on || sc->param->always_on) {
 		rv = GPIO_PIN_SET(pin->dev, pin->pin, sc->param->enable_active_high);
 		if (rv != 0) {
 			device_printf(dev, "Cannot set GPIO pin: %d\n",
 			    pin->pin);
-			return (rv);
+			goto out;
 		}
 	}
 
 	rv = GPIO_PIN_SETFLAGS(pin->dev, pin->pin, flags);
-	if (rv != 0) {
+	if (rv != 0)
 		device_printf(dev, "Cannot configure GPIO pin: %d\n", pin->pin);
-		return (rv);
-	}
-
-	return (0);
+	else if (sc->param->always_on)
+		sc->gpio_entry->always_on = true;
+out:
+	sx_xunlock(&sc->gpio_entry->lock);
+	return (rv);
 }
 
-/*
- * Enable/disable regulator.
- * Take shared GPIO pins in account
- */
 static int
 regnode_fixed_enable(struct regnode *regnode, bool enable, int *udelay)
 {
-	device_t dev;
 	struct regnode_fixed_sc *sc;
+	struct gpio_entry *entry;
 	struct gpiobus_pin *pin;
-	int rv;
+	int others, rv;
 
 	sc = regnode_get_softc(regnode);
-	dev = regnode_get_device(regnode);
-
+	entry = sc->gpio_entry;
 	*udelay = 0;
-	if (sc->gpio_entry == NULL)
+	if (entry == NULL)
 		return (0);
-	pin = &sc->gpio_entry->gpio_pin;
-	if (enable) {
-		sc->gpio_entry->enable_cnt++;
-		if (sc->gpio_entry->enable_cnt > 1)
-			return (0);
-	} else {
-		KASSERT(sc->gpio_entry->enable_cnt > 0,
-		    ("Invalid enable count"));
-		sc->gpio_entry->enable_cnt--;
-		if (sc->gpio_entry->enable_cnt >= 1)
-			return (0);
-	}
-	if (sc->gpio_entry->always_on && !enable)
-		return (0);
-	if (!sc->param->enable_active_high)
-		enable = !enable;
-	rv = GPIO_PIN_SET(pin->dev, pin->pin, enable);
-	if (rv != 0) {
-		device_printf(dev, "Cannot set GPIO pin: %d\n", pin->pin);
-		return (rv);
-	}
-	*udelay = sc->param->enable_delay;
-	return (0);
-}
 
-/*
- * Stop (physicaly shutdown) regulator.
- * Take shared GPIO pins in account
- */
-static int
-regnode_fixed_stop(struct regnode *regnode, int *udelay)
-{
-	device_t dev;
-	struct regnode_fixed_sc *sc;
-	struct gpiobus_pin *pin;
-	int rv;
-
-	sc = regnode_get_softc(regnode);
-	dev = regnode_get_device(regnode);
-
-	*udelay = 0;
-	if (sc->gpio_entry == NULL)
-		return (0);
-	if (sc->gpio_entry->always_on)
-		return (0);
-	pin = &sc->gpio_entry->gpio_pin;
-	if (sc->gpio_entry->enable_cnt > 0) {
-		/* Other regulator(s) are enabled. */
-		/* XXXX Any diagnostic message? Or error? */
-		return (0);
+	/*
+	 * A failed disable can leave this regulator holding the GPIO.
+	 * Count only other regulators when deciding whether to drive it.
+	 */
+	sx_xlock(&entry->lock);
+	others = entry->enable_cnt - sc->enabled;
+	KASSERT(others >= 0, ("Invalid shared GPIO enable count"));
+	if (others == 0 && (enable || !entry->always_on)) {
+		pin = &entry->gpio_pin;
+		rv = GPIO_PIN_SET(pin->dev, pin->pin,
+		    sc->param->enable_active_high ? enable : !enable);
+		if (rv != 0) {
+			device_printf(regnode_get_device(regnode),
+			    "Cannot set GPIO pin: %d\n", pin->pin);
+			sx_xunlock(&entry->lock);
+			return (rv);
+		}
+		*udelay = sc->param->enable_delay;
 	}
-	rv = GPIO_PIN_SET(pin->dev, pin->pin,
-	    sc->param->enable_active_high ? false: true);
-	if (rv != 0) {
-		device_printf(dev, "Cannot set GPIO pin: %d\n", pin->pin);
-		return (rv);
-	}
-	*udelay = sc->param->enable_delay;
+	entry->enable_cnt = others + enable;
+	sc->enabled = enable;
+	sx_xunlock(&entry->lock);
 	return (0);
 }
 
@@ -271,7 +235,9 @@ regnode_fixed_status(struct regnode *regnode, int *status)
 	}
 	pin = &sc->gpio_entry->gpio_pin;
 
+	sx_slock(&sc->gpio_entry->lock);
 	rv = GPIO_PIN_GET(pin->dev, pin->pin, &val);
+	sx_sunlock(&sc->gpio_entry->lock);
 	if (rv == 0) {
 		if (!sc->param->enable_active_high ^ (val != 0))
 			*status = REGULATOR_STATUS_ENABLED;
@@ -313,9 +279,6 @@ regnode_fixed_register(device_t dev, struct regnode_fixed_init_def *init_def)
 		device_printf(dev, "Cannot register regulator.\n");
 		return(ENXIO);
 	}
-
-	if (sc->gpio_entry != NULL)
-		sc->gpio_entry->always_on |= sc->param->always_on;
 
 	return (0);
 }
