@@ -28,6 +28,8 @@
 #define	 TX_LINE_MODE	(3U << 13)
 #define	USB2_TX_HOST	0x10
 #define	 DISC_AUTO_CLR	(1U << 2)
+#define	K1_USB2_HS_HOST_DISC	0x40
+#define	 K1_HS_HOST_DISC_CLR	(1U << 0)
 #define	USB2_HS_HOST_DISC	0x20
 #define	 HS_HOST_DISC_CLR	(1U << 8)
 #define	USB2_HSTXP	0x34
@@ -56,6 +58,7 @@ struct k3phy_softc {
 	clk_t clk;
 	phy_submode_t speed;
 	bool enabled;
+	bool k1;
 };
 
 static void
@@ -168,13 +171,15 @@ static int
 k3phy_disconnect(struct phynode *node, uint8_t portno)
 {
 	struct k3phy_softc *sc = device_get_softc(phynode_get_device(node));
-	uint32_t v;
+	uint32_t reg, mask, v;
 
 	if (sc->pipe != NULL)
 		return (EOPNOTSUPP);
-	v = bus_read_4(sc->res, USB2_HS_HOST_DISC);
-	if ((v & HS_HOST_DISC_CLR) == 0) {
-		bus_write_4(sc->res, USB2_HS_HOST_DISC, v | HS_HOST_DISC_CLR);
+	reg = sc->k1 ? K1_USB2_HS_HOST_DISC : USB2_HS_HOST_DISC;
+	mask = sc->k1 ? K1_HS_HOST_DISC_CLR : HS_HOST_DISC_CLR;
+	v = bus_read_4(sc->res, reg);
+	if ((v & mask) == 0) {
+		bus_write_4(sc->res, reg, v | mask);
 		fence();
 	}
 	return (0);
@@ -196,7 +201,9 @@ k3phy_probe(device_t dev)
 
 	if (!ofw_bus_status_okay(dev))
 		return (ENXIO);
-	if (ofw_bus_is_compatible(dev, "spacemit,k3-usb2-phy"))
+	if (ofw_bus_is_compatible(dev, "spacemit,k1-usb2-phy"))
+		device_set_desc(dev, "SpacemiT K1 USB 2.0 PHY");
+	else if (ofw_bus_is_compatible(dev, "spacemit,k3-usb2-phy"))
 		device_set_desc(dev, "SpacemiT K3 USB2 PHY");
 	else if (ofw_bus_is_compatible(dev, "spacemit,k3-usb3-phy"))
 		device_set_desc(dev, "SpacemiT K3 USB3 PHY");
@@ -213,6 +220,7 @@ k3phy_attach(device_t dev)
 	struct phynode *phy;
 	int error;
 
+	sc->k1 = ofw_bus_is_compatible(dev, "spacemit,k1-usb2-phy");
 	def.ofw_node = ofw_bus_get_node(dev);
 	sc->speed = PHY_SUBMODE_USB_HS;
 	sc->res = bus_alloc_resource_any(dev, SYS_RES_MEMORY, 0, RF_ACTIVE);
