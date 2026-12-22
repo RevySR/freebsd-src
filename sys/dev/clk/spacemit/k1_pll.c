@@ -30,14 +30,25 @@
 #include <dev/ofw/ofw_bus_subr.h>
 
 #include <dev/clk/clk.h>
+#include <dev/syscon/syscon.h>
 
 #include <dt-bindings/clock/spacemit,k1-syscon.h>
 
 #include "clkdev_if.h"
+#include "syscon_if.h"
 #include "k1_clk.h"
 
 #define K1_PLL1_SW2_CTRL 0x104
+#define K1_PLL2_SW1_CTRL 0x118
 #define K1_PLL2_SW2_CTRL 0x11C
+#define K1_PLL2_SW3_CTRL 0x120
+#define K1_PLL_ENABLE		(1U << 31)
+#define K1_PLL2_3GHZ_SW1	0x0050dd66
+#define K1_PLL2_3GHZ_SW3	0x3fe00000
+#define K1_MPMU_POSR		0x10
+#define K1_PLL2_LOCKED		(1U << 28)
+#define K1_PLL_LOCK_US		3000
+#define K1_PLL_POLL_US		5
 #define K1_PLL3_SW2_CTRL 0x128
 
 #define K1_PLL_ROOT(_clkname, _id, _rate)	\
@@ -152,7 +163,53 @@ k1_pll_set_freq(struct clknode *clk, uint64_t fin, uint64_t *fout,
 	return (0);
 }
 
+/*
+ * A divider gate does not power its source.  Firmware can leave PLL2
+ * disabled when both CPU clusters boot from PLL3.  Never change a PLL
+ * profile while a consumer could be using it.
+ */
+static int
+k1_pll_set_gate(struct clknode *clk, bool enable)
+{
+	struct k1_clkdev_softc *sc;
+	struct k1_clk_def *def;
+	struct syscon *mpmu;
+	uint32_t cfg, ctrl;
+	device_t dev;
+	int error, t;
+
+	def = clknode_get_softc(clk);
+	if (def->clkdef.id != CLK_PLL2)
+		return (k1_clk_set_gate(clk, enable));
+	if (!enable)
+		return (0);
+
+	dev = clknode_get_device(clk);
+	sc = device_get_softc(dev);
+	error = syscon_get_by_ofw_property(dev, 0, "spacemit,mpmu", &mpmu);
+	if (error != 0)
+		return (error);
+	cfg = SYSCON_READ_4(sc->syscon.syscon, K1_PLL2_SW1_CTRL);
+	ctrl = SYSCON_READ_4(sc->syscon.syscon, K1_PLL2_SW3_CTRL);
+	if (cfg != K1_PLL2_3GHZ_SW1 ||
+	    (ctrl & ~K1_PLL_ENABLE) != K1_PLL2_3GHZ_SW3)
+		return (EINVAL);
+	if ((ctrl & K1_PLL_ENABLE) == 0) {
+		error = SYSCON_MODIFY_4(sc->syscon.syscon, K1_PLL2_SW3_CTRL,
+		    0, K1_PLL_ENABLE);
+		if (error != 0)
+			return (error);
+	}
+	for (t = 0; t < K1_PLL_LOCK_US; t += K1_PLL_POLL_US) {
+		if ((SYSCON_READ_4(mpmu, K1_MPMU_POSR) & K1_PLL2_LOCKED) != 0)
+			return (0);
+		DELAY(K1_PLL_POLL_US);
+	}
+	return (ETIMEDOUT);
+}
+
 static clknode_method_t k1_pll_clknode_methods[] = {
+	CLKNODEMETHOD(clknode_set_gate,		k1_pll_set_gate),
 	CLKNODEMETHOD(clknode_set_freq,		k1_pll_set_freq),
 	CLKNODEMETHOD(clknode_recalc_freq,	k1_pll_recalc_freq),
 	CLKNODEMETHOD_END

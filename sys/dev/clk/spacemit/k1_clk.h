@@ -134,6 +134,8 @@ struct k1_clkdev_softc {
 	clknode_class_t clknode_class;
 };
 
+int k1_clk_set_gate(struct clknode *, bool);
+
 DECLARE_CLASS(k1_clkdev_driver);
 DECLARE_CLASS(k1_clknode_class);
 

@@ -175,7 +175,7 @@ static device_method_t k1_clkdev_methods[] = {
 DEFINE_CLASS_1(k1_clkdev, k1_clkdev_driver, k1_clkdev_methods,
     sizeof(struct k1_clkdev_softc), syscon_generic_driver);
 
-static int
+int
 k1_clk_set_gate(struct clknode *clk, bool enable)
 {
 	struct k1_clkdev_softc *sc;
