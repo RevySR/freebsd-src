@@ -190,10 +190,9 @@ eqos_miibus_statchg(device_t dev)
 
 	EQOS_ASSERT_LOCKED(sc);
 
-	if (mii->mii_media_status & IFM_ACTIVE)
-		sc->link_up = true;
-	else
-		sc->link_up = false;
+	sc->link_up = (mii->mii_media_status & IFM_ACTIVE) != 0;
+	if (!sc->link_up)
+		return;
 
 	reg = RD4(sc, GMAC_MAC_CONFIGURATION);
 
@@ -231,6 +230,19 @@ eqos_miibus_statchg(device_t dev)
 	IF_EQOS_SET_SPEED(dev, IFM_SUBTYPE(mii->mii_media_active));
 
 	WR4(sc, GMAC_MAC_1US_TIC_COUNTER, (sc->csr_clock / 1000000) - 1);
+}
+
+static void
+eqos_miibus_linkchg(device_t dev)
+{
+	struct eqos_softc *sc = device_get_softc(dev);
+	struct mii_data *mii = device_get_softc(sc->miibus);
+
+	EQOS_ASSERT_LOCKED(sc);
+
+	/* The PHY can report a carrier change without a media change. */
+	if (sc->link_up != ((mii->mii_media_status & IFM_ACTIVE) != 0))
+		eqos_miibus_statchg(dev);
 }
 
 static void
@@ -1917,6 +1929,7 @@ static device_method_t eqos_methods[] = {
 	DEVMETHOD(miibus_readreg,	eqos_miibus_readreg),
 	DEVMETHOD(miibus_writereg,	eqos_miibus_writereg),
 	DEVMETHOD(miibus_statchg,	eqos_miibus_statchg),
+	DEVMETHOD(miibus_linkchg,	eqos_miibus_linkchg),
 
 	DEVMETHOD_END
 };
