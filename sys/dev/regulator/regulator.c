@@ -118,6 +118,7 @@ struct regnode {
 	struct sx		lock;		/* Lock for this regulator */
 	int			ref_cnt;	/* Reference counter */
 	int			enable_cnt;	/* Enabled counter */
+	bool			disabled;	/* Stopped before a parent */
 
 	struct regnode_std_param std_param;	/* Standard parameters */
 
@@ -629,7 +630,7 @@ regnode_enable(struct regnode *regnode)
 
 	/* Handle this node. */
 	REGNODE_XLOCK(regnode);
-	if (regnode->enable_cnt == 0) {
+	if (regnode->enable_cnt == 0 || regnode->disabled) {
 		rv = REGNODE_ENABLE(regnode, true, &udelay);
 		if (rv != 0) {
 			REGNODE_UNLOCK(regnode);
@@ -638,6 +639,7 @@ regnode_enable(struct regnode *regnode)
 			return (rv);
 		}
 		regnode_delay(udelay);
+		regnode->disabled = false;
 	}
 	regnode->enable_cnt++;
 	REGNODE_UNLOCK(regnode);
@@ -654,11 +656,13 @@ regnode_disable(struct regnode *regnode)
 	int rv;
 
 	REG_TOPO_ASSERT();
-	rv = 0;
+	rv = regnode_resolve_parent(regnode);
+	if (rv != 0)
+		return (rv);
 
 	REGNODE_XLOCK(regnode);
 	/* Disable regulator for each node in chain, starting from consumer. */
-	if (regnode->enable_cnt == 1 &&
+	if (regnode->enable_cnt == 1 && !regnode->disabled &&
 	    (regnode->flags & REGULATOR_FLAGS_NOT_DISABLE) == 0 &&
 	    !regnode->std_param.always_on) {
 		rv = REGNODE_ENABLE(regnode, false, &udelay);
@@ -667,15 +671,23 @@ regnode_disable(struct regnode *regnode)
 			return (rv);
 		}
 		regnode_delay(udelay);
+		regnode->disabled = true;
 	}
 	regnode->enable_cnt--;
 	REGNODE_UNLOCK(regnode);
 
-	rv = regnode_resolve_parent(regnode);
-	if (rv != 0)
-		return (rv);
-	if (regnode->parent != NULL)
-		rv = regnode_disable(regnode->parent);
+	if (regnode->parent == NULL)
+		return (0);
+	rv = regnode_disable(regnode->parent);
+	if (rv != 0) {
+		/*
+		 * The consumer still owns this reference.  A retry must
+		 * release the parent without stopping the child twice.
+		 */
+		REGNODE_XLOCK(regnode);
+		regnode->enable_cnt++;
+		REGNODE_UNLOCK(regnode);
+	}
 	return (rv);
 }
 
