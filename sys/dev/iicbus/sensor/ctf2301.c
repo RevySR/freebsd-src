@@ -30,6 +30,7 @@
 #define	 CONFIG_STANDBY	(1U << 6)
 #define	 CONFIG_TACH	(1U << 2)
 #define	 CONFIG_CRIT_RW	(1U << 1)
+#define	CONV_RATE	0x04
 #define	LOCAL_MAX_HI	0x05
 #define	LOCAL_MAX_LO	0x06
 #define	REMOTE_MAX_HI	0x07
@@ -671,6 +672,46 @@ out:
 }
 
 static int
+ctf_interval(SYSCTL_HANDLER_ARGS)
+{
+	/* Conversion rates in millihertz, in register order (table 11). */
+	static const int rates[] = {
+		50, 100, 204, 406, 1000, 1626, 3257, 6494, 9303
+	};
+	device_t dev = arg1;
+	struct ctf_softc *sc = device_get_softc(dev);
+	int best, diff, error, i, ms;
+	uint8_t rate;
+
+	sx_xlock(&sc->lock);
+	error = ctf_read_byte(dev, CONV_RATE, &rate);
+	if (error != 0)
+		goto out;
+	/* All codes above the last distinct rate select the fastest one. */
+	rate = MIN(rate, nitems(rates) - 1);
+	ms = (1000000 + rates[rate] / 2) / rates[rate];
+	error = sysctl_handle_int(oidp, &ms, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		goto out;
+	if (ms < 0) {
+		error = EINVAL;
+		goto out;
+	}
+	best = INT_MAX;
+	for (i = 0; i < nitems(rates); i++) {
+		diff = abs(ms - (1000000 + rates[i] / 2) / rates[i]);
+		if (diff < best) {
+			best = diff;
+			rate = i;
+		}
+	}
+	error = ctf_write_byte(dev, CONV_RATE, rate);
+out:
+	sx_xunlock(&sc->lock);
+	return (error);
+}
+
+static int
 ctf_probe(device_t dev)
 {
 
@@ -714,6 +755,9 @@ ctf_attach(device_t dev)
 	ctx = &sc->sysctls;
 	sysctl_ctx_init(ctx);
 	tree = SYSCTL_CHILDREN(device_get_sysctl_tree(dev));
+	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "update_interval",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, dev, 0,
+	    ctf_interval, "I", "Conversion interval in milliseconds");
 	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "local",
 	    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, dev, LOCAL_HI,
 	    ctf_temperature, "IK3", "Local temperature");
