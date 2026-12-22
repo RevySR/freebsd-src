@@ -2179,17 +2179,16 @@ sdhci_start_command(struct sdhci_slot *slot, struct mmc_command *cmd)
 	if (cmd->data != NULL || (cmd->flags & MMC_RSP_BUSY))
 		mask |= SDHCI_DAT_INHIBIT;
 	/*
-	 * We shouldn't wait for DAT for stop commands or CMD19/CMD21.  Note
-	 * that these latter are also special in that SDHCI_CMD_DATA should
-	 * be set below but no actual data is ever read from the controller.
-	*/
+	 * Stop commands and controller tuning do not wait for DAT.
+	 * Identify tuning by the command object since MMC also uses
+	 * CMD19 to write the bus test pattern.
+	 */
 #ifdef MMCCAM
 	if ((slot->ccb != NULL && cmd == &slot->ccb->mmcio.stop) ||
 #else
 	if (cmd == slot->req->stop ||
 #endif
-	    __predict_false(cmd->opcode == MMC_SEND_TUNING_BLOCK ||
-	    cmd->opcode == MMC_SEND_TUNING_BLOCK_HS200))
+	    __predict_false(cmd == slot->tune_cmd))
 		mask &= ~SDHCI_DAT_INHIBIT;
 	/*
 	 *  Wait for bus no more then 250 ms.  Typically there will be no wait
@@ -2285,8 +2284,7 @@ sdhci_finish_command(struct sdhci_slot *slot)
 	 * Main restore point for the case when command interrupt
 	 * happened first.
 	 */
-	if (__predict_true(slot->curcmd->opcode != MMC_SEND_TUNING_BLOCK &&
-	    slot->curcmd->opcode != MMC_SEND_TUNING_BLOCK_HS200))
+	if (__predict_true(slot->curcmd != slot->tune_cmd))
 		WR4(slot, SDHCI_SIGNAL_ENABLE, slot->intmask |=
 		    SDHCI_INT_RESPONSE);
 	/* In case of error - reset host and return. */
@@ -2719,8 +2717,7 @@ sdhci_data_irq(struct sdhci_slot *slot, uint32_t intmask)
 
 	/* Handle tuning completion interrupt. */
 	if (__predict_false((intmask & SDHCI_INT_DATA_AVAIL) &&
-	    (slot->curcmd->opcode == MMC_SEND_TUNING_BLOCK ||
-	    slot->curcmd->opcode == MMC_SEND_TUNING_BLOCK_HS200))) {
+	    slot->curcmd == slot->tune_cmd)) {
 		slot->req->flags |= MMC_TUNE_DONE;
 		sdhci_finish_command(slot);
 		sdhci_finish_data(slot);
