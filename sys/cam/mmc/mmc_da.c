@@ -783,6 +783,8 @@ sddaregister(struct cam_periph *periph, void *arg)
 	softc->periph = periph;
 
 	xpt_schedule(periph, CAM_PRIORITY_XPT);
+	/* Keep the peripheral alive until the initialization task unlocks it. */
+	cam_periph_doacquire(periph);
 	TASK_INIT(&softc->start_init_task, 0, sdda_start_init_task, periph);
 	taskqueue_enqueue(taskqueue_thread, &softc->start_init_task);
 
@@ -1108,11 +1110,13 @@ sdda_start_init_task(void *context, int pending)
 		      CAM_PRIORITY_NORMAL);
 
 	cam_periph_lock(periph);
-	cam_periph_hold(periph, PRIBIO|PCATCH);
-	sdda_start_init(context, new_ccb);
-	cam_periph_unhold(periph);
+	if (cam_periph_hold(periph, PRIBIO) == 0) {
+		sdda_start_init(context, new_ccb);
+		cam_periph_unhold(periph);
+	}
 	cam_periph_unlock(periph);
 	xpt_free_ccb(new_ccb);
+	cam_periph_release(periph);
 }
 
 static int
@@ -1272,11 +1276,6 @@ sdda_start_init(void *context, union ccb *start_ccb)
 	bool use_hs200 = false;
 
 	CAM_DEBUG(periph->path, CAM_DEBUG_TRACE, ("sdda_start_init\n"));
-	/* periph was held for us when this task was enqueued */
-	if ((periph->flags & CAM_PERIPH_INVALID) != 0) {
-		cam_periph_release(periph);
-		return;
-	}
 
 	struct sdda_softc *softc = (struct sdda_softc *)periph->softc;
 	struct mmc_params *mmcp = &periph->path->device->mmc_ident_data;
@@ -1540,7 +1539,6 @@ finish_hs_tests:
 
 	softc->state = SDDA_STATE_NORMAL;
 
-	cam_periph_unhold(periph);
 	/* MMC partitions support */
 	if (mmcp->card_features & CARD_FEATURE_MMC && mmc_get_spec_vers(periph) >= 4) {
 		sdda_process_mmc_partitions(periph, start_ccb);
@@ -1553,7 +1551,6 @@ finish_hs_tests:
 			return;
 		softc->part_curr = 0;
 	}
-	cam_periph_hold(periph, PRIBIO|PCATCH);
 
 	xpt_announce_periph(periph, softc->card_id_string);
 	/*
@@ -1613,7 +1610,6 @@ sdda_add_part(struct cam_periph *periph, u_int type, const char *name,
 	/*
 	 * Register this media as a disk
 	 */
-	(void)cam_periph_hold(periph, PRIBIO);
 	cam_periph_unlock(periph);
 
 	part->disk = disk_alloc();
@@ -1672,7 +1668,6 @@ sdda_add_part(struct cam_periph *periph, u_int type, const char *name,
 	}
 	disk_create(part->disk, DISK_VERSION);
 	cam_periph_lock(periph);
-	cam_periph_unhold(periph);
 
 	return (true);
 }
