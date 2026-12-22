@@ -4,6 +4,8 @@
  * Copyright (c) 2026 Han Gao <gaohan@iscas.ac.cn>
  */
 
+#include "opt_fdt_thermal.h"
+
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/bus.h>
@@ -14,6 +16,10 @@
 #include <sys/sysctl.h>
 #include <machine/bus.h>
 
+#ifdef DEV_FDT_THERMAL
+#include <sys/taskqueue.h>
+#include <dev/fdt/fdt_thermal.h>
+#endif
 #include <dev/ofw/openfirm.h>
 #include <dev/ofw/ofw_bus.h>
 #include <dev/ofw/ofw_bus_subr.h>
@@ -97,6 +103,15 @@ struct ctf_softc {
 	struct sx lock;
 	struct sysctl_ctx_list sysctls;
 	uint8_t config_changes;
+	bool managed;
+#ifdef DEV_FDT_THERMAL
+	struct fdt_thermal cooler;
+	struct timeout_task poll;
+	int state;
+	u_int errors;
+	bool saved_auto;
+	uint8_t saved_duty;
+#endif
 };
 
 static int
@@ -324,6 +339,17 @@ restore:
 }
 
 static int
+ctf_write_pwm(device_t dev, uint8_t reg, int scale, int value)
+{
+	uint8_t raw;
+
+	if (value < 0 || value > UINT8_MAX)
+		return (EINVAL);
+	raw = (value * scale + UINT8_MAX / 2) / UINT8_MAX;
+	return (ctf_write_byte(dev, reg, raw));
+}
+
+static int
 ctf_pwm(SYSCTL_HANDLER_ARGS)
 {
 	device_t dev = arg1;
@@ -333,6 +359,10 @@ ctf_pwm(SYSCTL_HANDLER_ARGS)
 	int error, scale, value;
 
 	sx_xlock(&sc->lock);
+	if (req->newptr != NULL && sc->managed) {
+		error = EBUSY;
+		goto out;
+	}
 	error = ctf_pwm_config(dev, &pwm);
 	if (error != 0)
 		goto out;
@@ -353,12 +383,8 @@ ctf_pwm(SYSCTL_HANDLER_ARGS)
 		goto out;
 	if ((pwm.config & PWM_MANUAL) == 0)
 		error = EPERM;
-	else if (value < 0 || value > UINT8_MAX)
-		error = EINVAL;
-	else {
-		raw = (value * scale + UINT8_MAX / 2) / UINT8_MAX;
-		error = ctf_write_byte(dev, arg2, raw);
-	}
+	else
+		error = ctf_write_pwm(dev, arg2, scale, value);
 out:
 	sx_xunlock(&sc->lock);
 	return (error);
@@ -394,6 +420,10 @@ ctf_pwm_mode(SYSCTL_HANDLER_ARGS)
 	int error, mode;
 
 	sx_xlock(&sc->lock);
+	if (req->newptr != NULL && sc->managed) {
+		error = EBUSY;
+		goto out;
+	}
 	error = ctf_read_byte(dev, FAN_CONFIG, &config);
 	if (error != 0)
 		goto out;
@@ -430,6 +460,10 @@ ctf_curve_temp(SYSCTL_HANDLER_ARGS)
 	int base, error, step, temp;
 
 	sx_xlock(&sc->lock);
+	if (req->newptr != NULL && sc->managed) {
+		error = EBUSY;
+		goto out;
+	}
 	error = ctf_read_byte(dev, ENHANCED, &enhanced);
 	if (error == 0)
 		error = ctf_read_byte(dev, LUT_OFFSET, &offset);
@@ -473,6 +507,10 @@ ctf_curve_hyst(SYSCTL_HANDLER_ARGS)
 	int error, value;
 
 	sx_xlock(&sc->lock);
+	if (req->newptr != NULL && sc->managed) {
+		error = EBUSY;
+		goto out;
+	}
 	error = ctf_read_byte(dev, LUT_HYST, &raw);
 	if (error != 0)
 		goto out;
@@ -740,6 +778,151 @@ ctf_alarms(SYSCTL_HANDLER_ARGS)
 	return (sysctl_handle_int(oidp, &alarms, 0, req));
 }
 
+#ifdef DEV_FDT_THERMAL
+#define	CTF_COOLER_IDLE	(-1)
+
+/* Save the firmware or user setting on the first cooling request. */
+static int
+ctf_cooling_set(device_t dev, u_int target)
+{
+	struct ctf_softc *sc = device_get_softc(dev);
+	struct ctf_pwm pwm;
+	int error;
+
+	sx_assert(&sc->lock, SA_XLOCKED);
+	if (sc->managed && sc->state == (int)target)
+		return (0);
+	error = ctf_pwm_config(dev, &pwm);
+	if (error != 0)
+		return (error);
+	if (!sc->managed) {
+		sc->saved_auto = (pwm.config & PWM_MANUAL) == 0;
+		if (!sc->saved_auto) {
+			error = ctf_read_byte(dev, PWM_VALUE, &sc->saved_duty);
+			if (error != 0)
+				return (error);
+		}
+		sc->managed = true;
+	}
+	if ((pwm.config & PWM_MANUAL) == 0) {
+		error = ctf_write_byte(dev, FAN_CONFIG, pwm.config | PWM_MANUAL);
+		if (error != 0)
+			return (error);
+	}
+	error = ctf_write_pwm(dev, PWM_VALUE, ctf_pwm_scale(&pwm), target);
+	if (error == 0)
+		sc->state = target;
+	return (error);
+}
+
+static int
+ctf_cooling_release(device_t dev)
+{
+	struct ctf_softc *sc = device_get_softc(dev);
+	uint8_t config;
+	int error;
+
+	sx_assert(&sc->lock, SA_XLOCKED);
+	if (!sc->managed)
+		return (0);
+	if (sc->saved_auto) {
+		error = ctf_read_byte(dev, FAN_CONFIG, &config);
+		if (error == 0)
+			error = ctf_write_byte(dev, FAN_CONFIG,
+			    config & ~PWM_MANUAL);
+	} else
+		error = ctf_write_byte(dev, PWM_VALUE, sc->saved_duty);
+	if (error == 0) {
+		sc->managed = false;
+		sc->state = CTF_COOLER_IDLE;
+	}
+	return (error);
+}
+
+static void
+ctf_schedule(struct ctf_softc *sc)
+{
+
+	taskqueue_enqueue_timeout_sbt(taskqueue_thread, &sc->poll,
+	    sc->cooler.interval * SBT_1MS, 0, 0);
+}
+
+static void
+ctf_cooling_poll(void *arg, int pending)
+{
+	device_t dev = arg;
+	struct ctf_softc *sc = device_get_softc(dev);
+	u_int target;
+	int error;
+
+	error = fdt_thermal_poll(&sc->cooler, &target);
+	sx_xlock(&sc->lock);
+	if (error == 0) {
+		if (sc->cooler.active == 0)
+			error = ctf_cooling_release(dev);
+		else
+			error = ctf_cooling_set(dev, target);
+	}
+	if (error != 0) {
+		sc->errors++;
+		/* A failed write may still have changed the duty register. */
+		sc->state = CTF_COOLER_IDLE;
+		(void)ctf_cooling_set(dev, UINT8_MAX);
+	}
+	sx_xunlock(&sc->lock);
+	ctf_schedule(sc);
+}
+
+static void
+ctf_cooling_init(device_t dev, struct sysctl_oid_list *tree)
+{
+	struct ctf_softc *sc = device_get_softc(dev);
+	phandle_t node;
+	pcell_t cells;
+	int error;
+
+	node = ofw_bus_get_node(dev);
+	if (!OF_hasprop(node, "#cooling-cells"))
+		return;
+	if (OF_getencprop(node, "#cooling-cells", &cells, sizeof(cells)) !=
+	    sizeof(cells) || cells != 2) {
+		device_printf(dev, "Invalid #cooling-cells\n");
+		return;
+	}
+	error = fdt_thermal_bind(&sc->cooler, dev, UINT8_MAX);
+	if (error != 0) {
+		if (error != ENXIO)
+			device_printf(dev, "Cannot bind cooling maps: %d\n",
+			    error);
+		return;
+	}
+	sc->state = CTF_COOLER_IDLE;
+	SYSCTL_ADD_INT(&sc->sysctls, tree, OID_AUTO, "cooling_state",
+	    CTLFLAG_RD, &sc->state, 0, "Thermal duty (0 to 255, -1 when idle)");
+	SYSCTL_ADD_UINT(&sc->sysctls, tree, OID_AUTO, "cooling_errors",
+	    CTLFLAG_RD, &sc->errors, 0, "Failed sensor or fan transactions");
+	SYSCTL_ADD_UINT(&sc->sysctls, tree, OID_AUTO, "cooling_maps",
+	    CTLFLAG_RD, &sc->cooler.maps, 0, "Bound cooling maps");
+	TIMEOUT_TASK_INIT(taskqueue_thread, &sc->poll, 0, ctf_cooling_poll, dev);
+	ctf_schedule(sc);
+}
+
+static int
+ctf_cooling_stop(device_t dev)
+{
+	struct ctf_softc *sc = device_get_softc(dev);
+	int error;
+
+	if (sc->cooler.maps == 0)
+		return (0);
+	taskqueue_drain_timeout(taskqueue_thread, &sc->poll);
+	sx_xlock(&sc->lock);
+	error = ctf_cooling_release(dev);
+	sx_xunlock(&sc->lock);
+	return (error);
+}
+#endif
+
 static int
 ctf_probe(device_t dev)
 {
@@ -836,6 +1019,9 @@ ctf_attach(device_t dev)
 		    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, dev,
 		    TACH_LIMIT_LO, ctf_fan, "I", "Low fan speed limit in RPM");
 	}
+#ifdef DEV_FDT_THERMAL
+	ctf_cooling_init(dev, tree);
+#endif
 	return (0);
 }
 
@@ -846,9 +1032,24 @@ ctf_detach(device_t dev)
 	uint8_t config;
 	int error;
 
-	error = sysctl_ctx_free(&sc->sysctls);
-	if (error != 0)
+#ifdef DEV_FDT_THERMAL
+	error = ctf_cooling_stop(dev);
+	if (error != 0) {
+		ctf_schedule(sc);
 		return (error);
+	}
+#endif
+	error = sysctl_ctx_free(&sc->sysctls);
+	if (error != 0) {
+#ifdef DEV_FDT_THERMAL
+		if (sc->cooler.maps != 0)
+			ctf_schedule(sc);
+#endif
+		return (error);
+	}
+#ifdef DEV_FDT_THERMAL
+	fdt_thermal_unbind(&sc->cooler);
+#endif
 	if (sc->config_changes != 0) {
 		error = ctf_read_byte(dev, CONFIG, &config);
 		if (error == 0) {
@@ -868,6 +1069,9 @@ static device_method_t ctf_methods[] = {
 	DEVMETHOD(device_probe,		ctf_probe),
 	DEVMETHOD(device_attach,	ctf_attach),
 	DEVMETHOD(device_detach,	ctf_detach),
+#ifdef DEV_FDT_THERMAL
+	DEVMETHOD(device_shutdown,	ctf_cooling_stop),
+#endif
 	DEVMETHOD_END
 };
 static driver_t ctf_driver = {
