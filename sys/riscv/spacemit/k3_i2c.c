@@ -356,10 +356,14 @@ static int
 k3iic_probe(device_t dev)
 {
 
-	if (!ofw_bus_status_okay(dev) ||
-	    !ofw_bus_is_compatible(dev, "spacemit,k3-i2c"))
+	if (!ofw_bus_status_okay(dev))
 		return (ENXIO);
-	device_set_desc(dev, "SpacemiT K3 I2C master");
+	if (ofw_bus_is_compatible(dev, "spacemit,k1-i2c"))
+		device_set_desc(dev, "SpacemiT K1 I2C master");
+	else if (ofw_bus_is_compatible(dev, "spacemit,k3-i2c"))
+		device_set_desc(dev, "SpacemiT K3 I2C master");
+	else
+		return (ENXIO);
 	return (BUS_PROBE_DEFAULT);
 }
 
