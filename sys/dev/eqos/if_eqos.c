@@ -182,6 +182,27 @@ eqos_miibus_writereg(device_t dev, int phy, int reg, int val)
 }
 
 static void
+eqos_set_flow_control(struct eqos_softc *sc, int media)
+{
+	uint32_t rx, tx;
+	u_int i;
+
+	EQOS_ASSERT_LOCKED(sc);
+
+	rx = tx = 0;
+	if ((media & IFM_FDX) != 0) {
+		if ((media & IFM_ETH_RXPAUSE) != 0)
+			rx = GMAC_MAC_RX_FLOW_CTRL_RFE;
+		if ((media & IFM_ETH_TXPAUSE) != 0)
+			tx = GMAC_MAC_Q0_TX_FLOW_CTRL_TFE |
+			    GMAC_MAC_Q0_TX_FLOW_CTRL_PT_MASK;
+	}
+	WR4(sc, GMAC_MAC_RX_FLOW_CTRL, rx);
+	for (i = 0; i < sc->nqueues; i++)
+		WR4(sc, FLOW_REG(&sc->queues[i]), tx);
+}
+
+static void
 eqos_miibus_statchg(device_t dev)
 {
 	struct eqos_softc *sc = device_get_softc(dev);
@@ -191,8 +212,10 @@ eqos_miibus_statchg(device_t dev)
 	EQOS_ASSERT_LOCKED(sc);
 
 	sc->link_up = (mii->mii_media_status & IFM_ACTIVE) != 0;
-	if (!sc->link_up)
+	if (!sc->link_up) {
+		eqos_set_flow_control(sc, 0);
 		return;
+	}
 
 	reg = RD4(sc, GMAC_MAC_CONFIGURATION);
 
@@ -217,6 +240,7 @@ eqos_miibus_statchg(device_t dev)
 		break;
 	default:
 		sc->link_up = false;
+		eqos_set_flow_control(sc, 0);
 		return;
 	}
 
@@ -226,6 +250,7 @@ eqos_miibus_statchg(device_t dev)
 		reg &= ~GMAC_MAC_CONFIGURATION_DM;
 
 	WR4(sc, GMAC_MAC_CONFIGURATION, reg);
+	eqos_set_flow_control(sc, mii->mii_media_active);
 
 	IF_EQOS_SET_SPEED(dev, IFM_SUBTYPE(mii->mii_media_active));
 
@@ -791,6 +816,16 @@ eqos_init_queue(struct eqos_queue *q)
 		mtl_rx_val |= GMAC_MTL_RXQ0_OPERATION_MODE_DIS_TCP_EF;
 	if (sc->rxfifo != 0)
 		mtl_rx_val |= (sc->rxfifo - 1) << GMAC_MTL_RQS_SHIFT;
+	/*
+	 * Leave room for two more frames when requesting PAUSE, or one
+	 * on a 4 KiB FIFO.  The MAC gates transmission on negotiated PAUSE.
+	 */
+	if (sc->rxfifo >= 8192 / GMAC_MTL_FIFO_UNIT)
+		mtl_rx_val |= GMAC_MTL_RXQ0_OPERATION_MODE_EHFC |
+		    GMAC_MTL_RXQ_RFA_3072 | GMAC_MTL_RXQ_RFD_4608;
+	else if (sc->rxfifo >= 4096 / GMAC_MTL_FIFO_UNIT)
+		mtl_rx_val |= GMAC_MTL_RXQ0_OPERATION_MODE_EHFC |
+		    GMAC_MTL_RXQ_RFA_1536 | GMAC_MTL_RXQ_RFD_2560;
 	if (sc->nqueues > 1)
 		WR4(sc, MTL_REG(q, GMAC_MTL_TXQ0_WEIGHT), 0x10 + q->index);
 	WR4(sc, MTL_REG(q, GMAC_MTL_TXQ0_OPERATION_MODE),
@@ -800,12 +835,6 @@ eqos_init_queue(struct eqos_queue *q)
 	    mtl_rx_val |
 	    GMAC_MTL_RXQ0_OPERATION_MODE_FEP |
 	    GMAC_MTL_RXQ0_OPERATION_MODE_FUP);
-
-	/* Enable flow control */
-	val = RD4(sc, FLOW_REG(q));
-	val |= 0xFFFFU << GMAC_MAC_Q0_TX_FLOW_CTRL_PT_SHIFT;
-	val |= GMAC_MAC_Q0_TX_FLOW_CTRL_TFE;
-	WR4(sc, FLOW_REG(q), val);
 }
 
 static void
@@ -857,10 +886,6 @@ eqos_init(void *if_softc)
 	    GMAC_MMC_CONTROL_CNTFREEZ |
 	    GMAC_MMC_CONTROL_CNTPRST |
 	    GMAC_MMC_CONTROL_CNTPRSTLVL);
-
-	val = RD4(sc, GMAC_MAC_RX_FLOW_CTRL);
-	val |= GMAC_MAC_RX_FLOW_CTRL_RFE;
-	WR4(sc, GMAC_MAC_RX_FLOW_CTRL, val);
 
 	/* set RX queue mode. must be in DCB mode. */
 	if (sc->nqueues == 1)
@@ -1809,7 +1834,7 @@ eqos_attach(device_t dev)
 	/* Attach MII driver */
 	if ((error = mii_attach(sc->dev, &sc->miibus, ifp, eqos_media_change,
 	    eqos_media_status, BMSR_DEFCAPMASK, sc->phy_addr,
-	    MII_OFFSET_ANY, sc->mii_flags))) {
+	    MII_OFFSET_ANY, sc->mii_flags | MIIF_DOPAUSE))) {
 		device_printf(sc->dev, "PHY attach failed\n");
 		goto fail;
 	}

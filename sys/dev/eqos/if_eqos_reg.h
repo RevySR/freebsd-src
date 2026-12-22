@@ -63,13 +63,14 @@
 #define	GMAC_MAC_HASH_TABLE_REG1		0x0014
 #define	GMAC_MAC_VLAN_TAG			0x0050
 #define	GMAC_MAC_Q0_TX_FLOW_CTRL		0x0070
-#define	 GMAC_MAC_Q0_TX_FLOW_CTRL_PT_SHIFT	16
+#define	 GMAC_MAC_Q0_TX_FLOW_CTRL_PT_MASK	(0xffffU << 16)
 #define	 GMAC_MAC_Q0_TX_FLOW_CTRL_TFE		(1U << 1)
 #define	GMAC_MAC_RX_FLOW_CTRL			0x0090
 #define	 GMAC_MAC_RX_FLOW_CTRL_RFE		(1U << 0)
 #define	GMAC_RXQ_PRIORITY(n)			(0xa8 + 4 * ((n) / 4))
 #define	GMAC_MTL_RXQ_DMA_MAP(n)			(0xc30 + 4 * ((n) / 4))
 #define	GMAC_MTL_TXQ0_WEIGHT			0xd18
+#define	GMAC_MTL_FIFO_UNIT			256	/* bytes */
 #define	GMAC_MTL_TQS_SHIFT			16
 #define	GMAC_MTL_RQS_SHIFT			20
 #define	GMAC_DMA_SYSBUS_MODE_AAL		(1U << 12)
@@ -218,6 +219,12 @@
 #define	 GMAC_MTL_Q0_INTERRUPT_CTRL_STATUS_TXUIE	(1U << 8)
 #define	 GMAC_MTL_Q0_INTERRUPT_CTRL_STATUS_TXUNFIS	(1U << 0)
 #define	GMAC_MTL_RXQ0_OPERATION_MODE		0x0D30
+/* Free space at which a queue asserts (RFA) or releases (RFD) PAUSE. */
+#define	 GMAC_MTL_RXQ_RFD_4608			(7U << 14)
+#define	 GMAC_MTL_RXQ_RFD_2560			(3U << 14)
+#define	 GMAC_MTL_RXQ_RFA_3072			(4U << 8)
+#define	 GMAC_MTL_RXQ_RFA_1536			(1U << 8)
+#define	 GMAC_MTL_RXQ0_OPERATION_MODE_EHFC		(1U << 7)
 #define	 GMAC_MTL_RXQ0_OPERATION_MODE_DIS_TCP_EF	(1U << 6)
 #define	 GMAC_MTL_RXQ0_OPERATION_MODE_RSF		(1U << 5)
 #define	 GMAC_MTL_RXQ0_OPERATION_MODE_FEP		(1U << 4)
