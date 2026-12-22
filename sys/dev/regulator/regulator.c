@@ -75,6 +75,7 @@ static int regnode_method_set_voltage(struct regnode *regnode, int min_uvolt,
 static int regnode_method_get_voltage(struct regnode *regnode, int *uvolt);
 static void regulator_constraint(void *dummy);
 static void regulator_shutdown(void *dummy);
+static int regnode_disable_impl(struct regnode *regnode, bool release);
 
 /*
  * Regulator controller methods.
@@ -119,6 +120,7 @@ struct regnode {
 	int			ref_cnt;	/* Reference counter */
 	int			enable_cnt;	/* Enabled counter */
 	bool			disabled;	/* Stopped before a parent */
+	bool			parent_held;	/* Last release failed */
 
 	struct regnode_std_param std_param;	/* Standard parameters */
 
@@ -613,6 +615,7 @@ regnode_get_parent(struct regnode *regnode)
 int
 regnode_enable(struct regnode *regnode)
 {
+	bool parent_held;
 	int udelay;
 	int rv;
 
@@ -635,22 +638,28 @@ regnode_enable(struct regnode *regnode)
 		if (rv != 0) {
 			REGNODE_UNLOCK(regnode);
 			if (regnode->parent != NULL)
-				(void)regnode_disable(regnode->parent);
+				(void)regnode_disable_impl(regnode->parent, true);
 			return (rv);
 		}
 		regnode_delay(udelay);
 		regnode->disabled = false;
 	}
 	regnode->enable_cnt++;
+	/* Replace the hold from a failed release with this user's hold. */
+	parent_held = regnode->parent_held;
+	regnode->parent_held = false;
 	REGNODE_UNLOCK(regnode);
+	if (parent_held)
+		(void)regnode_disable_impl(regnode->parent, true);
 	return (0);
 }
 
 /*
- * Disable regulator.
+ * A normal disable can be retried.  A release or a failed enable has
+ * no consumer left to retry it.
  */
-int
-regnode_disable(struct regnode *regnode)
+static int
+regnode_disable_impl(struct regnode *regnode, bool release)
 {
 	int udelay;
 	int rv;
@@ -667,6 +676,14 @@ regnode_disable(struct regnode *regnode)
 	    !regnode->std_param.always_on) {
 		rv = REGNODE_ENABLE(regnode, false, &udelay);
 		if (rv != 0) {
+			/*
+			 * Power may still be on.  Keep the input supply until
+			 * the next enable or a successful hardware stop.
+			 */
+			if (release) {
+				regnode->enable_cnt--;
+				regnode->parent_held = regnode->parent != NULL;
+			}
 			REGNODE_UNLOCK(regnode);
 			return (rv);
 		}
@@ -678,8 +695,8 @@ regnode_disable(struct regnode *regnode)
 
 	if (regnode->parent == NULL)
 		return (0);
-	rv = regnode_disable(regnode->parent);
-	if (rv != 0) {
+	rv = regnode_disable_impl(regnode->parent, release);
+	if (rv != 0 && !release) {
 		/*
 		 * The consumer still owns this reference.  A retry must
 		 * release the parent without stopping the child twice.
@@ -691,12 +708,20 @@ regnode_disable(struct regnode *regnode)
 	return (rv);
 }
 
+int
+regnode_disable(struct regnode *regnode)
+{
+
+	return (regnode_disable_impl(regnode, false));
+}
+
 /*
  * Stop regulator.
  */
 int
 regnode_stop(struct regnode *regnode, int depth)
 {
+	bool parent_held;
 	int udelay;
 	int rv;
 
@@ -719,8 +744,12 @@ regnode_stop(struct regnode *regnode, int depth)
 		}
 		regnode_delay(udelay);
 	}
+	parent_held = regnode->parent_held;
+	regnode->parent_held = false;
 	REGNODE_UNLOCK(regnode);
 
+	if (parent_held)
+		return (regnode_disable_impl(regnode->parent, true));
 	rv = regnode_resolve_parent(regnode);
 	if (rv != 0)
 		return (rv);
@@ -1112,13 +1141,15 @@ int
 regulator_release(regulator_t reg)
 {
 	struct regnode *regnode;
+	int rv;
 
 	regnode = reg->regnode;
 	KASSERT(regnode->ref_cnt > 0,
 	   ("Attempt to access unreferenced regulator: %s\n", regnode->name));
 	REG_TOPO_SLOCK();
+	rv = 0;
 	while (reg->enable_cnt > 0) {
-		regnode_disable(regnode);
+		rv = regnode_disable_impl(regnode, true);
 		reg->enable_cnt--;
 	}
 	REGNODE_XLOCK(regnode);
@@ -1128,7 +1159,7 @@ regulator_release(regulator_t reg)
 	REG_TOPO_UNLOCK();
 
 	free(reg, M_REGULATOR);
-	return (0);
+	return (rv);
 }
 
 #ifdef FDT
