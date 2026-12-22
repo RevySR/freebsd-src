@@ -2,6 +2,7 @@ dev/clk/spacemit/k1_clk.c	optional k1_ccu fdt syscon
 dev/clk/spacemit/k1_pll.c	optional k1_ccu fdt syscon
 dev/clk/spacemit/k1_apmu.c	optional k1_ccu fdt syscon
 
+dev/clk/spacemit/k1_mpmu.c	optional k1_ccu fdt syscon
 dev/sdhci/sdhci_fdt_spacemit.c	optional fdt sdhci sdhci_spacemit
 
 riscv/spacemit/k3_apmu.c	optional k3_apmu syscon clk hwreset fdt
