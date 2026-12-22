@@ -152,7 +152,7 @@ ufshci_dev_read_flag(struct ufshci_controller *ctrlr,
 
 static int
 ufshci_dev_set_flag(struct ufshci_controller *ctrlr,
-    enum ufshci_flags flag_type)
+    enum ufshci_flags flag_type, uint8_t index)
 {
 	struct ufshci_completion_poll_status status;
 	struct ufshci_query_param param;
@@ -160,7 +160,7 @@ ufshci_dev_set_flag(struct ufshci_controller *ctrlr,
 	param.function = UFSHCI_QUERY_FUNC_STANDARD_WRITE_REQUEST;
 	param.opcode = UFSHCI_QUERY_OPCODE_SET_FLAG;
 	param.type = flag_type;
-	param.index = 0;
+	param.index = index;
 	param.selector = 0;
 	param.value = 0;
 	param.desc_size = 0;
@@ -170,7 +170,7 @@ ufshci_dev_set_flag(struct ufshci_controller *ctrlr,
 
 static int
 ufshci_dev_clear_flag(struct ufshci_controller *ctrlr,
-    enum ufshci_flags flag_type)
+    enum ufshci_flags flag_type, uint8_t index)
 {
 	struct ufshci_completion_poll_status status;
 	struct ufshci_query_param param;
@@ -178,7 +178,7 @@ ufshci_dev_clear_flag(struct ufshci_controller *ctrlr,
 	param.function = UFSHCI_QUERY_FUNC_STANDARD_WRITE_REQUEST;
 	param.opcode = UFSHCI_QUERY_OPCODE_CLEAR_FLAG;
 	param.type = flag_type;
-	param.index = 0;
+	param.index = index;
 	param.selector = 0;
 	param.value = 0;
 	param.desc_size = 0;
@@ -240,7 +240,7 @@ ufshci_dev_init(struct ufshci_controller *ctrlr)
 	int error;
 	const uint8_t device_init_completed = 0;
 
-	error = ufshci_dev_set_flag(ctrlr, UFSHCI_FLAG_F_DEVICE_INIT);
+	error = ufshci_dev_set_flag(ctrlr, UFSHCI_FLAG_F_DEVICE_INIT, 0);
 	if (error)
 		return (error);
 
@@ -587,7 +587,8 @@ ufshci_dev_enable_write_booster(struct ufshci_controller *ctrlr)
 	int error;
 
 	/* Enable WriteBooster */
-	error = ufshci_dev_set_flag(ctrlr, UFSHCI_FLAG_F_WRITE_BOOSTER_EN);
+	error = ufshci_dev_set_flag(ctrlr, UFSHCI_FLAG_F_WRITE_BOOSTER_EN,
+	    dev->wb_query_index);
 	if (error) {
 		ufshci_printf(ctrlr, "Failed to enable WriteBooster\n");
 		return (error);
@@ -596,23 +597,36 @@ ufshci_dev_enable_write_booster(struct ufshci_controller *ctrlr)
 
 	/* Enable WriteBooster buffer flush during hibernate */
 	error = ufshci_dev_set_flag(ctrlr,
-	    UFSHCI_FLAG_F_WB_BUFFER_FLUSH_DURING_HIBERNATE);
+	    UFSHCI_FLAG_F_WB_BUFFER_FLUSH_DURING_HIBERNATE,
+	    dev->wb_query_index);
 	if (error) {
 		ufshci_printf(ctrlr,
 		    "Failed to enable WriteBooster buffer flush during hibernate\n");
-		return (error);
+		goto disable;
 	}
 
 	/* Enable WriteBooster buffer flush */
-	error = ufshci_dev_set_flag(ctrlr, UFSHCI_FLAG_F_WB_BUFFER_FLUSH_EN);
+	error = ufshci_dev_set_flag(ctrlr, UFSHCI_FLAG_F_WB_BUFFER_FLUSH_EN,
+	    dev->wb_query_index);
 	if (error) {
 		ufshci_printf(ctrlr,
 		    "Failed to enable WriteBooster buffer flush\n");
-		return (error);
+		if (!ctrlr->is_failed)
+			(void)ufshci_dev_clear_flag(ctrlr,
+			    UFSHCI_FLAG_F_WB_BUFFER_FLUSH_DURING_HIBERNATE,
+			    dev->wb_query_index);
+		goto disable;
 	}
 	dev->is_wb_flush_enabled = true;
 
 	return (0);
+
+disable:
+	if (!ctrlr->is_failed &&
+	    ufshci_dev_clear_flag(ctrlr, UFSHCI_FLAG_F_WRITE_BOOSTER_EN,
+	    dev->wb_query_index) == 0)
+		dev->is_wb_enabled = false;
+	return (error);
 }
 
 static int
@@ -622,7 +636,8 @@ ufshci_dev_disable_write_booster(struct ufshci_controller *ctrlr)
 	int error;
 
 	/* Disable WriteBooster buffer flush */
-	error = ufshci_dev_clear_flag(ctrlr, UFSHCI_FLAG_F_WB_BUFFER_FLUSH_EN);
+	error = ufshci_dev_clear_flag(ctrlr, UFSHCI_FLAG_F_WB_BUFFER_FLUSH_EN,
+	    dev->wb_query_index);
 	if (error) {
 		ufshci_printf(ctrlr,
 		    "Failed to disable WriteBooster buffer flush\n");
@@ -632,7 +647,8 @@ ufshci_dev_disable_write_booster(struct ufshci_controller *ctrlr)
 
 	/* Disable WriteBooster buffer flush during hibernate */
 	error = ufshci_dev_clear_flag(ctrlr,
-	    UFSHCI_FLAG_F_WB_BUFFER_FLUSH_DURING_HIBERNATE);
+	    UFSHCI_FLAG_F_WB_BUFFER_FLUSH_DURING_HIBERNATE,
+	    dev->wb_query_index);
 	if (error) {
 		ufshci_printf(ctrlr,
 		    "Failed to disable WriteBooster buffer flush during hibernate\n");
@@ -640,7 +656,8 @@ ufshci_dev_disable_write_booster(struct ufshci_controller *ctrlr)
 	}
 
 	/* Disable WriteBooster */
-	error = ufshci_dev_clear_flag(ctrlr, UFSHCI_FLAG_F_WRITE_BOOSTER_EN);
+	error = ufshci_dev_clear_flag(ctrlr, UFSHCI_FLAG_F_WRITE_BOOSTER_EN,
+	    dev->wb_query_index);
 	if (error) {
 		ufshci_printf(ctrlr, "Failed to disable WriteBooster\n");
 		return (error);
@@ -655,17 +672,12 @@ ufshci_dev_is_write_booster_buffer_life_time_left(
     struct ufshci_controller *ctrlr, bool *is_life_time_left)
 {
 	struct ufshci_device *dev = &ctrlr->ufs_dev;
-	uint8_t buffer_lun;
 	uint64_t life_time;
 	uint32_t error;
 
-	if (dev->wb_buffer_type == UFSHCI_DESC_WB_BUF_TYPE_LU_DEDICATED)
-		buffer_lun = dev->wb_dedicated_lu;
-	else
-		buffer_lun = 0;
-
 	error = ufshci_dev_read_attribute(ctrlr,
-	    UFSHCI_ATTR_B_WB_BUFFER_LIFE_TIME_EST, buffer_lun, 0, &life_time);
+	    UFSHCI_ATTR_B_WB_BUFFER_LIFE_TIME_EST, dev->wb_query_index, 0,
+	    &life_time);
 	if (error)
 		return (error);
 
@@ -685,7 +697,6 @@ ufshci_dev_need_write_booster_buffer_flush(struct ufshci_controller *ctrlr,
 	struct ufshci_device *dev = &ctrlr->ufs_dev;
 	bool is_life_time_left = false;
 	uint64_t available_buffer_size, current_buffer_size;
-	uint8_t buffer_lun;
 	uint32_t error;
 
 	*need_flush = false;
@@ -701,13 +712,8 @@ ufshci_dev_need_write_booster_buffer_flush(struct ufshci_controller *ctrlr,
 	if (!is_life_time_left)
 		return (ufshci_dev_disable_write_booster(ctrlr));
 
-	if (dev->wb_buffer_type == UFSHCI_DESC_WB_BUF_TYPE_LU_DEDICATED)
-		buffer_lun = dev->wb_dedicated_lu;
-	else
-		buffer_lun = 0;
-
 	error = ufshci_dev_read_attribute(ctrlr,
-	    UFSHCI_ATTR_B_AVAILABLE_WB_BUFFER_SIZE, buffer_lun, 0,
+	    UFSHCI_ATTR_B_AVAILABLE_WB_BUFFER_SIZE, dev->wb_query_index, 0,
 	    &available_buffer_size);
 	if (error)
 		return (error);
@@ -724,7 +730,7 @@ ufshci_dev_need_write_booster_buffer_flush(struct ufshci_controller *ctrlr,
 		 * below write_booster_flush_threshold is left.
 		 */
 		error = ufshci_dev_read_attribute(ctrlr,
-		    UFSHCI_ATTR_D_CURRENT_WB_BUFFER_SIZE, buffer_lun, 0,
+		    UFSHCI_ATTR_D_CURRENT_WB_BUFFER_SIZE, dev->wb_query_index, 0,
 		    &current_buffer_size);
 		if (error)
 			return (error);
@@ -749,28 +755,31 @@ ufshci_dev_need_write_booster_buffer_flush(struct ufshci_controller *ctrlr,
 	return (0);
 }
 
-int
+void
 ufshci_dev_config_write_booster(struct ufshci_controller *ctrlr)
 {
 	struct ufshci_device *dev = &ctrlr->ufs_dev;
+	struct ufshci_unit_descriptor unit_desc;
 	uint32_t extended_ufs_feature_support;
 	uint32_t alloc_units = 0;
-	struct ufshci_unit_descriptor unit_desc;
-	uint8_t lun;
+	uint8_t lun, remaining;
 	bool is_life_time_left;
 	uint32_t mega_byte = 1024 * 1024;
-	uint32_t error = 0;
+	int error;
 
+	dev->is_wb_enabled = false;
+	dev->is_wb_flush_enabled = false;
+	dev->wb_buffer_size_mb = 0;
+	dev->wb_query_index = 0;
+	if (dev->dev_desc.bLength < sizeof(dev->dev_desc))
+		return;
 	extended_ufs_feature_support = be32toh(
 	    dev->dev_desc.dExtendedUfsFeaturesSupport);
 	if (!(extended_ufs_feature_support &
 		UFSHCI_DESC_EXT_UFS_FEATURE_WRITE_BOOSTER)) {
 		/* This device does not support Write Booster */
-		return (0);
+		return;
 	}
-
-	if (ufshci_dev_enable_write_booster(ctrlr))
-		return (0);
 
 	/* Get WriteBooster buffer parameters */
 	dev->wb_buffer_type = dev->dev_desc.bWriteBoosterBufferType;
@@ -786,22 +795,24 @@ ufshci_dev_config_write_booster(struct ufshci_controller *ctrlr)
 	if (dev->wb_buffer_type == UFSHCI_DESC_WB_BUF_TYPE_SINGLE_SHARED) {
 		alloc_units = be32toh(
 		    dev->dev_desc.dNumSharedWriteBoosterBufferAllocUnits);
-		ufshci_printf(ctrlr,
-		    "WriteBooster buffer type = Shared, alloc_units=%d\n",
-		    alloc_units);
 	} else if (dev->wb_buffer_type ==
 	    UFSHCI_DESC_WB_BUF_TYPE_LU_DEDICATED) {
-		ufshci_printf(ctrlr, "WriteBooster buffer type = Dedicated\n");
-		for (lun = 0; lun < ctrlr->max_lun_count; lun++) {
-			/* Find a dedicated buffer using a unit descriptor */
-			if (ufshci_dev_read_unit_descriptor(ctrlr, lun,
-				&unit_desc))
+		remaining = dev->dev_desc.bNumberLU;
+		for (lun = 0; lun < UFSHCI_WB_MAX_LUNS && remaining != 0;
+		    lun++) {
+			error = ufshci_dev_read_unit_descriptor(ctrlr, lun,
+			    &unit_desc);
+			if (ctrlr->is_failed)
+				return;
+			if (error != 0 || unit_desc.bLength < sizeof(unit_desc) ||
+			    unit_desc.bUnitIndex != lun || !unit_desc.bLUEnable)
 				continue;
 
+			remaining--;
 			alloc_units = be32toh(
 			    unit_desc.dLUNumWriteBoosterBufferAllocUnits);
 			if (alloc_units) {
-				dev->wb_dedicated_lu = lun;
+				dev->wb_query_index = lun;
 				break;
 			}
 		}
@@ -809,13 +820,12 @@ ufshci_dev_config_write_booster(struct ufshci_controller *ctrlr)
 		ufshci_printf(ctrlr,
 		    "Not supported WriteBooster buffer type: 0x%x\n",
 		    dev->wb_buffer_type);
-		goto out;
+		return;
 	}
 
-	if (alloc_units == 0) {
-		ufshci_printf(ctrlr, "The WriteBooster buffer size is zero\n");
-		goto out;
-	}
+	/* Support alone does not imply that a buffer was provisioned. */
+	if (alloc_units == 0)
+		return;
 
 	dev->wb_buffer_size_mb = alloc_units *
 	    dev->geo_desc.bAllocationUnitSize *
@@ -834,19 +844,16 @@ ufshci_dev_config_write_booster(struct ufshci_controller *ctrlr)
 	error = ufshci_dev_is_write_booster_buffer_life_time_left(ctrlr,
 	    &is_life_time_left);
 	if (error)
-		goto out;
+		return;
 
 	if (!is_life_time_left) {
 		ufshci_printf(ctrlr,
 		    "There is no WriteBooster buffer life time left.\n");
-		goto out;
+		return;
 	}
 
-	ufshci_printf(ctrlr, "WriteBooster Enabled\n");
-	return (0);
-out:
-	ufshci_dev_disable_write_booster(ctrlr);
-	return (error);
+	if (ufshci_dev_enable_write_booster(ctrlr) == 0)
+		ufshci_printf(ctrlr, "WriteBooster Enabled\n");
 }
 
 int

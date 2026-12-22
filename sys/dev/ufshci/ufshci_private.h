@@ -56,6 +56,9 @@ MALLOC_DECLARE(M_UFSHCI);
 
 #define UFSHCI_SECTOR_SIZE	      (512)
 
+/* Only the first eight logical units can have a dedicated buffer. */
+#define UFSHCI_WB_MAX_LUNS	      8
+
 struct ufshci_controller;
 
 struct ufshci_platform_ops {
@@ -301,7 +304,7 @@ struct ufshci_device {
 	uint32_t wb_buffer_type;
 	uint32_t wb_buffer_size_mb;
 	uint32_t wb_user_space_config_option;
-	uint8_t wb_dedicated_lu;
+	uint8_t wb_query_index;	/* Dedicated LU or zero for a shared buffer. */
 	uint32_t write_booster_flush_threshold;
 
 	/* Power mode */
@@ -515,7 +518,7 @@ u_int ufshci_dev_ref_clk_wait(struct ufshci_controller *ctrlr);
 int ufshci_dev_get_descriptor(struct ufshci_controller *ctrlr);
 int ufshci_dev_read_health(struct ufshci_controller *ctrlr,
     struct ufshci_device_healthd_descriptor *desc);
-int ufshci_dev_config_write_booster(struct ufshci_controller *ctrlr);
+void ufshci_dev_config_write_booster(struct ufshci_controller *ctrlr);
 int ufshci_dev_get_current_power_mode(struct ufshci_controller *ctrlr,
     uint8_t *power_mode);
 int ufshci_dev_link_state_transition(struct ufshci_controller *ctrlr,

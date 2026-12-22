@@ -159,10 +159,10 @@ ufshci_ctrlr_start(struct ufshci_controller *ctrlr, bool resetting)
 		return;
 	}
 
-	if (ufshci_dev_config_write_booster(ctrlr)) {
-		ufshci_ctrlr_fail(ctrlr);
+	/* WriteBooster is optional, but a query timeout can fail the host. */
+	ufshci_dev_config_write_booster(ctrlr);
+	if (ctrlr->is_failed)
 		return;
-	}
 
 	ufshci_dev_init_auto_hibernate(ctrlr);
 
