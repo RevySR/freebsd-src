@@ -1955,16 +1955,25 @@ uhub_detach(device_t dev)
 static int
 uhub_suspend(device_t dev)
 {
+	struct uhub_softc *sc = device_get_softc(dev);
+
 	DPRINTF("\n");
-	/* Sub-devices are not suspended here! */
+
+	/* Stop polling before the controller suspends the endpoint. */
+	usbd_transfer_drain(sc->sc_xfer[UHUB_INTR_TRANSFER]);
 	return (0);
 }
 
 static int
 uhub_resume(device_t dev)
 {
+	struct uhub_softc *sc = device_get_softc(dev);
+
 	DPRINTF("\n");
-	/* Sub-devices are not resumed here! */
+
+	USB_MTX_LOCK(&sc->sc_mtx);
+	usbd_transfer_start(sc->sc_xfer[UHUB_INTR_TRANSFER]);
+	USB_MTX_UNLOCK(&sc->sc_mtx);
 	return (0);
 }
 
