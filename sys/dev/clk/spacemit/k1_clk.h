@@ -13,6 +13,7 @@
 #define	_K1_CLK_H_
 
 #include <dev/clk/clk.h>
+#include <dev/syscon/syscon_generic.h>
 
 /*
  * Helper macro to count the number of parent clocks passed
@@ -114,12 +115,12 @@ struct k1_clk_def {
 struct k1_reset_def {
 	uint32_t reg;
 	uint32_t mask;
+	bool active_high;
 };
 
 struct k1_clkdev_softc {
-	struct mtx mtx;
+	struct syscon_generic_softc syscon;
 	struct clkdom *clkdom;
-	struct resource *res;
 
 	const struct k1_clk_def *clks;
 	const struct k1_reset_def *resets;

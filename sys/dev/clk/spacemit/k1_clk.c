@@ -34,7 +34,10 @@
 
 #include <dev/hwreset/hwreset.h>
 
+#include <dev/syscon/syscon.h>
+
 #include "k1_clk.h"
+#include "syscon_if.h"
 #include "clkdev_if.h"
 #include "hwreset_if.h"
 
@@ -45,8 +48,8 @@
 #define DEVICE_UNLOCK(_clk)				\
 	CLKDEV_DEVICE_UNLOCK(clknode_get_device(_clk))
 
-#define READ4(sc, reg)		bus_read_4((sc)->res, (reg))
-#define WRITE4(sc, reg, val)	bus_write_4((sc)->res, (reg), (val))
+#define READ4(sc, reg)		bus_read_4((sc)->syscon.mem_res, (reg))
+#define WRITE4(sc, reg, val)	bus_write_4((sc)->syscon.mem_res, (reg), (val))
 
 static int
 k1_clk_register(struct clkdom *clkdom,
@@ -70,19 +73,15 @@ k1_clk_register(struct clkdom *clkdom,
 static void
 k1_clkdev_lock(device_t dev)
 {
-	struct k1_clkdev_softc *sc;
 
-	sc = device_get_softc(dev);
-	mtx_lock(&sc->mtx);
+	SYSCON_DEVICE_LOCK(dev);
 }
 
 static void
 k1_clkdev_unlock(device_t dev)
 {
-	struct k1_clkdev_softc *sc;
 
-	sc = device_get_softc(dev);
-	mtx_unlock(&sc->mtx);
+	SYSCON_DEVICE_UNLOCK(dev);
 }
 
 int
@@ -90,27 +89,15 @@ k1_clk_attach(device_t dev)
 {
 	struct k1_clkdev_softc *sc;
 	clknode_class_t class;
-	int error, rid, i;
+	int error, i;
 
 	sc = device_get_softc(dev);
-	mtx_init(&sc->mtx, device_get_nameunit(dev), NULL, MTX_DEF);
-
-	if (sc->resets != NULL)
-		hwreset_register_ofw_provider(dev);
-
 	sc->clkdom = clkdom_create(dev);
-	if (sc->clkdom == NULL) {
-		device_printf(dev, "Couldn't create clkdom\n");
-		return (ENXIO);
-	}
-
-	rid = 0;
-	sc->res = bus_alloc_resource_any(dev, SYS_RES_MEMORY,
-	    &rid, RF_ACTIVE);
-	if (sc->res == NULL) {
-		device_printf(dev, "Can't allocate memory\n");
-		return (ENXIO);
-	}
+	if (sc->clkdom == NULL)
+		return (ENOMEM);
+	error = syscon_generic_attach(dev);
+	if (error != 0)
+		return (error);
 
 	class = sc->clknode_class != NULL ?
 	    sc->clknode_class : &k1_clknode_class;
@@ -119,7 +106,7 @@ k1_clk_attach(device_t dev)
 		if (error != 0) {
 			device_printf(dev, "Failed to register clock '%s'\n",
 			    sc->clks[i].clkdef.name);
-			bus_free_resource(dev, SYS_RES_MEMORY, sc->res);
+			(void)DEVICE_DETACH(dev);
 			return (error);
 		}
 	}
@@ -127,10 +114,12 @@ k1_clk_attach(device_t dev)
 	error = clkdom_finit(sc->clkdom);
 	if (error != 0) {
 		device_printf(dev, "clkdom_finit() returned %d\n", error);
-		bus_free_resource(dev, SYS_RES_MEMORY, sc->res);
+		(void)DEVICE_DETACH(dev);
 		return (error);
 	}
 
+	if (sc->resets != NULL)
+		hwreset_register_ofw_provider(dev);
 	if (bootverbose)
 		clkdom_dump(sc->clkdom);
 
@@ -152,15 +141,23 @@ k1_clkdev_reset_assert(device_t dev, intptr_t id, bool assert)
 	if (rdef->mask == 0)
 		return (EINVAL);
 
-	mtx_lock(&sc->mtx);
-	val = READ4(sc, rdef->reg);
-	if (assert)
-		val &= ~rdef->mask;
-	else
-		val |= rdef->mask;
-	WRITE4(sc, rdef->reg, val);
-	mtx_unlock(&sc->mtx);
+	val = assert == rdef->active_high ? rdef->mask : 0;
+	return (SYSCON_MODIFY_4(sc->syscon.syscon, rdef->reg,
+	    rdef->mask, val));
+}
 
+static int
+k1_clkdev_reset_status(device_t dev, intptr_t id, bool *asserted)
+{
+	struct k1_clkdev_softc *sc = device_get_softc(dev);
+	const struct k1_reset_def *rdef;
+	uint32_t val;
+
+	if (id < 0 || id >= sc->nresets || sc->resets[id].mask == 0)
+		return (EINVAL);
+	rdef = &sc->resets[id];
+	val = SYSCON_READ_4(sc->syscon.syscon, rdef->reg);
+	*asserted = ((val & rdef->mask) != 0) == rdef->active_high;
 	return (0);
 }
 
@@ -171,11 +168,12 @@ static device_method_t k1_clkdev_methods[] = {
 
 	/* Reset interface */
 	DEVMETHOD(hwreset_assert,	k1_clkdev_reset_assert),
+	DEVMETHOD(hwreset_is_asserted,	k1_clkdev_reset_status),
 
 	DEVMETHOD_END
 };
-DEFINE_CLASS_0(k1_clkdev, k1_clkdev_driver, k1_clkdev_methods,
-    sizeof(struct k1_clkdev_softc));
+DEFINE_CLASS_1(k1_clkdev, k1_clkdev_driver, k1_clkdev_methods,
+    sizeof(struct k1_clkdev_softc), syscon_generic_driver);
 
 static int
 k1_clk_set_gate(struct clknode *clk, bool enable)
@@ -186,7 +184,7 @@ k1_clk_set_gate(struct clknode *clk, bool enable)
 
 	sc = device_get_softc(clknode_get_device(clk));
 	clk_sc = clknode_get_softc(clk);
-	if (clk_sc->gate_mask == 0 || clk_sc->reg == 0)
+	if (clk_sc->gate_mask == 0)
 		return (0);
 
 	DEVICE_LOCK(clk);
