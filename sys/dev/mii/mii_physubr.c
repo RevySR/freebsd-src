@@ -226,7 +226,7 @@ mii_phy_setmedia(struct mii_softc *sc)
 			if ((sc->mii_flags & MIIF_HAVE_GTCR) != 0 &&
 			    (sc->mii_extcapabilities &
 			    (EXTSR_1000THDX | EXTSR_1000TFDX)) != 0)
-				anar |= ANAR_X_PAUSE_ASYM;
+				anar |= ANAR_PAUSE_ASYM;
 		}
 	}
 
@@ -269,7 +269,7 @@ mii_phy_auto(struct mii_softc *sc)
 			if (((sc->mii_flags & MIIF_HAVE_GTCR) != 0) &&
 			    (sc->mii_extcapabilities &
 			    (EXTSR_1000THDX | EXTSR_1000TFDX)) != 0)
-				anar |= ANAR_X_PAUSE_ASYM;
+				anar |= ANAR_PAUSE_ASYM;
 		}
 		PHY_WRITE(sc, MII_ANAR, anar);
 		if ((sc->mii_flags & MIIF_HAVE_GTCR) != 0) {
