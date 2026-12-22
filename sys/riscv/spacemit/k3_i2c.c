@@ -138,7 +138,10 @@ k3iic_reset(device_t dev, u_char speed, u_char addr, u_char *oldaddr)
 	sc->ctrl = CR_SCL | CR_NO_GCALL | CR_STOP_DET;
 	if (freq > K3IIC_FAST_FREQ_HZ)
 		sc->ctrl |= CR_FAST;
-	sc->timing = lv << shift;
+	/* Firmware may return to standard mode to reset the board via P1. */
+	sc->timing = bus_read_4(sc->res, ILCR);
+	sc->timing &= ~(K3IIC_DIV_MAX << shift);
+	sc->timing |= lv << shift;
 	sc->rate = sc->input / (2 * lv + overhead);
 	k3iic_init(sc);
 	sx_xunlock(&sc->lock);
