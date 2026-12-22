@@ -21,6 +21,7 @@ riscv/spacemit/k3_qspi.c	optional k3_qspi spibus fdt clk hwreset fdt_pinctrl
 riscv/spacemit/k3_pdma.c	optional k3_pdma xdma fdt clk hwreset
 riscv/spacemit/k3_spi.c	optional k3_spi spibus fdt clk hwreset fdt_pinctrl
 riscv/spacemit/k3_i2s.c	optional k3_i2s sound fdt clk hwreset fdt_pinctrl xdma
+riscv/spacemit/k1_phy.c		optional k3_usb phy syscon clk hwreset fdt_pinctrl fdt | k1_pcie phy syscon clk hwreset fdt_pinctrl fdt
 riscv/spacemit/k3_phy.c		optional k3_usb phy syscon fdt | k3_pcie phy syscon fdt
 riscv/spacemit/k3_combophy.c	optional k3_usb phy syscon fdt | k3_pcie phy syscon fdt
 riscv/spacemit/k3_usbphy.c	optional k3_usb phy clk syscon fdt
