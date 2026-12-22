@@ -977,6 +977,60 @@ mmc_set_vccq(struct mmc_softc *sc, struct mmc_ivars *ivar,
 		return (MMC_ERR_NONE);
 }
 
+/*
+ * Some bridges cannot complete the MMC bus test write.  Compare an
+ * EXT_CSD read at each candidate width with the original one-bit read.
+ * Discovery must leave both ends in one-bit mode for the next card.
+ */
+static int
+mmc_probe_ext_csd_width(struct mmc_softc *sc, struct mmc_ivars *ivar,
+    uint32_t caps)
+{
+	static const struct {
+		uint32_t cap;
+		enum mmc_bus_width width;
+	} widths[] = {
+		{ MMC_CAP_8_BIT_DATA, bus_width_8 },
+		{ MMC_CAP_4_BIT_DATA, bus_width_4 },
+	};
+	uint8_t *buf;
+	int err;
+	u_int i;
+	bool match;
+
+	buf = malloc(MMC_EXTCSD_SIZE, M_DEVBUF, M_WAITOK);
+	err = MMC_ERR_NONE;
+	for (i = 0; i < nitems(widths); i++) {
+		if ((caps & widths[i].cap) == 0)
+			continue;
+		ivar->bus_width = widths[i].width;
+		match = false;
+		err = mmc_set_card_bus_width(sc, ivar, bus_timing_normal);
+		if (err == MMC_ERR_NONE) {
+			mmcbr_set_bus_width(sc->dev, ivar->bus_width);
+			if (mmcbr_update_ios(sc->dev) == 0 &&
+			    mmc_send_ext_csd(sc->dev, sc->dev, buf) == MMC_ERR_NONE)
+				match = mmc_ext_csd_matches(ivar->raw_ext_csd,
+				    buf);
+		}
+
+		/* A failed switch can leave the card width uncertain. */
+		ivar->bus_width = bus_width_1;
+		err = mmc_set_card_bus_width(sc, ivar, bus_timing_normal);
+		mmcbr_set_bus_width(sc->dev, bus_width_1);
+		if (mmcbr_update_ios(sc->dev) != 0)
+			err = MMC_ERR_FAILED;
+		if (err != MMC_ERR_NONE)
+			break;
+		if (match) {
+			ivar->bus_width = widths[i].width;
+			break;
+		}
+	}
+	free(buf, M_DEVBUF);
+	return (err);
+}
+
 static const uint8_t p8[8] = {
 	0x55, 0xAA, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 };
@@ -1808,7 +1862,16 @@ mmc_discover_cards(struct mmc_softc *sc)
 				ivar->high_cap = 1;
 			}
 			/* Find maximum supported bus width. */
-			ivar->bus_width = mmc_test_bus_width(sc);
+			if (host_caps & MMC_CAP_MMC_EXT_CSD_WIDTH) {
+				err = mmc_probe_ext_csd_width(sc, ivar, host_caps);
+				if (err != MMC_ERR_NONE) {
+					device_printf(sc->dev,
+					    "Cannot restore 1-bit bus width: %d\n",
+					    err);
+					goto free_ivar;
+				}
+			} else
+				ivar->bus_width = mmc_test_bus_width(sc);
 			/* Get device speeds beyond normal mode. */
 			card_type = ext_csd[EXT_CSD_CARD_TYPE];
 			if ((card_type & EXT_CSD_CARD_TYPE_HS_52) != 0) {

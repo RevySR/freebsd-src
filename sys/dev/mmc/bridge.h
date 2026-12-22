@@ -180,6 +180,7 @@ struct mmc_host {
 #define	MMC_CAP_NO_SDIO		(1 << 24) /* Skip SDIO discovery */
 #define	MMC_CAP_NO_SD		(1 << 25) /* Skip SD memory discovery */
 #define	MMC_CAP_NO_MMC		(1 << 26) /* Skip MMC discovery */
+#define	MMC_CAP_MMC_EXT_CSD_WIDTH (1 << 27) /* Verify width with EXT_CSD */
 	enum mmc_card_mode mode;
 	struct mmc_ios ios;	/* Current state of the host */
 };

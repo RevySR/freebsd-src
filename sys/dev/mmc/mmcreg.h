@@ -372,6 +372,7 @@ struct mmc_request {
 #define	EXT_CSD_BOOT_WP_STATUS	174	/* RO */
 #define	EXT_CSD_ERASE_GRP_DEF	175	/* R/W */
 #define	EXT_CSD_PART_CONFIG	179	/* R/W */
+#define	EXT_CSD_ERASED_MEM_CONT	181	/* RO */
 #define	EXT_CSD_BUS_WIDTH	183	/* R/W */
 #define	EXT_CSD_STROBE_SUPPORT	184	/* RO */
 #define	EXT_CSD_HS_TIMING	185	/* R/W */
@@ -379,17 +380,22 @@ struct mmc_request {
 #define	EXT_CSD_CARD_TYPE	196	/* RO */
 #define	EXT_CSD_DRIVER_STRENGTH	197	/* RO */
 #define	EXT_CSD_REV		192	/* RO */
+#define	EXT_CSD_STRUCTURE	194	/* RO */
 #define	EXT_CSD_PART_SWITCH_TO	199	/* RO */
 #define	EXT_CSD_PWR_CL_52_195	200	/* RO */
 #define	EXT_CSD_PWR_CL_26_195	201	/* RO */
 #define	EXT_CSD_PWR_CL_52_360	202	/* RO */
 #define	EXT_CSD_PWR_CL_26_360	203	/* RO */
 #define	EXT_CSD_SEC_CNT		212	/* RO, 4 bytes */
+#define	EXT_CSD_S_A_TIMEOUT	217	/* RO */
 #define	EXT_CSD_HC_WP_GRP_SIZE	221	/* RO */
 #define	EXT_CSD_ERASE_TO_MULT	223	/* RO */
 #define	EXT_CSD_ERASE_GRP_SIZE	224	/* RO */
 #define	EXT_CSD_BOOT_SIZE_MULT	226	/* RO */
+#define	EXT_CSD_SEC_TRIM_MULT	229	/* RO */
+#define	EXT_CSD_SEC_ERASE_MULT	230	/* RO */
 #define	EXT_CSD_SEC_FEATURE_SUPPORT 231	/* RO */
+#define	EXT_CSD_TRIM_MULT	232	/* RO */
 #define	EXT_CSD_PWR_CL_200_195	236	/* RO */
 #define	EXT_CSD_PWR_CL_200_360	237	/* RO */
 #define	EXT_CSD_PWR_CL_52_195_DDR 238	/* RO */
