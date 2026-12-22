@@ -191,7 +191,7 @@ out:
 int
 mmc_switch_status(device_t busdev, device_t dev, uint16_t rca, u_int timeout)
 {
-	struct timeval cur, end;
+	sbintime_t end;
 	int err, crc_timeout;
 	uint32_t status;
 
@@ -202,7 +202,7 @@ mmc_switch_status(device_t busdev, device_t dev, uint16_t rca, u_int timeout)
 	 * type MMC_CAP_WAIT_WHILE_BUSY will issue mmc_send_status() only
 	 * once and then exit the loop.
 	 */
-	end.tv_sec = end.tv_usec = 0;
+	end = getsbinuptime() + ustosbt(timeout);
 	for (;;) {
 		crc_timeout=0;
 		do {
@@ -221,12 +221,7 @@ mmc_switch_status(device_t busdev, device_t dev, uint16_t rca, u_int timeout)
 			break;
 		if (R1_CURRENT_STATE(status) == R1_STATE_TRAN)
 			break;
-		getmicrouptime(&cur);
-		if (end.tv_sec == 0 && end.tv_usec == 0) {
-			end.tv_usec = timeout;
-			timevaladd(&end, &cur);
-		}
-		if (timevalcmp(&cur, &end, >)) {
+		if (getsbinuptime() > end) {
 			err = MMC_ERR_TIMEOUT;
 			break;
 		}

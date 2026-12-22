@@ -67,6 +67,7 @@
 #include <sys/time.h>
 
 #include <dev/mmc/bridge.h>
+#include <dev/mmc/mmc_ext_csd.h>
 #include <dev/mmc/mmc_private.h>
 #include <dev/mmc/mmc_subr.h>
 #include <dev/mmc/mmcreg.h>
@@ -1799,6 +1800,7 @@ mmc_discover_cards(struct mmc_softc *sc)
 			}
 			ext_csd = ivar->raw_ext_csd;
 			rev = ext_csd[EXT_CSD_REV];
+			ivar->cmd6_time = mmc_ext_csd_cmd6_ms(ext_csd) * 1000;
 			/* Handle extended capacity from EXT_CSD */
 			sec_count = le32dec(&ext_csd[EXT_CSD_SEC_CNT]);
 			if (sec_count != 0) {
@@ -1864,14 +1866,6 @@ mmc_discover_cards(struct mmc_softc *sc)
 				setbit(&ivar->timings, bus_timing_mmc_hs400es);
 				setbit(&ivar->vccq_180, bus_timing_mmc_hs400es);
 			}
-			/*
-			 * Determine generic switch timeout (provided in
-			 * units of 10 ms), defaulting to 500 ms.
-			 */
-			ivar->cmd6_time = 500 * 1000;
-			if (rev >= 6)
-				ivar->cmd6_time = 10 *
-				    ext_csd[EXT_CSD_GEN_CMD6_TIME];
 			/* Handle HC erase sector size. */
 			if (ext_csd[EXT_CSD_ERASE_GRP_SIZE] != 0) {
 				ivar->erase_sector = 1024 *
