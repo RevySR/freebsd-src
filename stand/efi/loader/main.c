@@ -1507,13 +1507,6 @@ main(int argc, CHAR16 *argv[])
 	 */
 	setenv("console", "efi", 1);
 	uhowto = parse_uefi_con_out();
-#if defined(__riscv)
-	/*
-	 * This workaround likely is papering over a real issue
-	 */
-	if ((uhowto & RB_SERIAL) != 0)
-		setenv("console", "comconsole", 1);
-#endif
 	cons_probe();
 
 	/* Set print_delay variable to have hooks in place. */
