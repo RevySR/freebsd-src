@@ -494,20 +494,19 @@ xdma_ofw_get(device_t dev, const char *prop)
 
 	dma_dev = OF_device_from_xref(parent);
 	if (dma_dev == NULL) {
+		free(cells, M_OFWPROP);
 		device_printf(dev,
 		    "%s can't get dma device.\n", __func__);
 		return (NULL);
 	}
 
-	xdma = malloc(sizeof(struct xdma_controller),
-	    M_XDMA, M_WAITOK | M_ZERO);
-	xdma->dev = dev;
-	xdma->dma_dev = dma_dev;
-
-	TAILQ_INIT(&xdma->channels);
-
-	xdma_ofw_md_data(xdma, cells, ncells);
+	xdma = xdma_get(dev, dma_dev);
+	error = xdma_ofw_md_data(xdma, cells, ncells);
 	free(cells, M_OFWPROP);
+	if (error != 0) {
+		xdma_put(xdma);
+		return (NULL);
+	}
 
 	return (xdma);
 }
