@@ -1169,6 +1169,33 @@ sdda_set_bus_width(struct cam_periph *periph, union ccb *ccb, int width)
 }
 
 static int
+sdda_verify_bus_width(struct cam_periph *periph, union ccb *ccb,
+    uint32_t caps, enum mmc_bus_width *width)
+{
+	struct sdda_softc *softc = periph->softc;
+	uint8_t buf[MMC_EXTCSD_SIZE];
+	int err;
+
+	while (*width != bus_width_1) {
+		err = sdda_set_bus_width(periph, ccb, *width);
+		if (err == MMC_ERR_NONE &&
+		    mmc_send_ext_csd(periph, ccb, buf, sizeof(buf)) ==
+		    MMC_ERR_NONE && mmc_ext_csd_matches(softc->raw_ext_csd, buf))
+			return (MMC_ERR_NONE);
+
+		/* Return to the known one-bit configuration before retrying. */
+		err = sdda_set_bus_width(periph, ccb, bus_width_1);
+		if (err != MMC_ERR_NONE)
+			return (err);
+		if (*width == bus_width_8 && (caps & MMC_CAP_4_BIT_DATA))
+			*width = bus_width_4;
+		else
+			*width = bus_width_1;
+	}
+	return (MMC_ERR_NONE);
+}
+
+static int
 sdda_set_host_clock(union ccb *ccb, int clock)
 {
 	struct ccb_trans_settings_mmc *cts;
@@ -1496,11 +1523,7 @@ finish_hs_tests:
 	if (mmcp->card_features & CARD_FEATURE_SD20 &&
 	    softc->scr.bus_widths & SD_SCR_BUS_WIDTH_4)
 		max_card_bus_width = bus_width_4;
-	/*
-	 * Unlike SD, MMC cards don't have any information about supported bus width...
-	 * So we need to perform read/write test to find out the width.
-	 */
-	/* TODO: figure out bus width for MMC; use 8-bit for now (to test on BBB) */
+	/* MMC cards do not report their maximum bus width. */
 	if (mmcp->card_features & CARD_FEATURE_MMC)
 		max_card_bus_width = bus_width_8;
 
@@ -1510,11 +1533,25 @@ finish_hs_tests:
 		   bus_width_str(desired_bus_width),
 		   bus_width_str(max_host_bus_width),
 		   bus_width_str(max_card_bus_width)));
-	err = sdda_set_bus_width(periph, start_ccb, desired_bus_width);
-	if (err != MMC_ERR_NONE) {
-		CAM_DEBUG(periph->path, CAM_DEBUG_PERIPH,
-		    ("Cannot set bus width to %s, err %d\n",
-		    bus_width_str(desired_bus_width), err));
+	if ((mmcp->card_features & CARD_FEATURE_MMC) != 0 &&
+	    (host_caps & MMC_CAP_MMC_EXT_CSD_WIDTH) != 0 &&
+	    mmc_get_spec_vers(periph) >= 4) {
+		err = sdda_verify_bus_width(periph, start_ccb, host_caps,
+		    &desired_bus_width);
+		if (err != MMC_ERR_NONE) {
+			xpt_print(periph->path,
+			    "Cannot restore 1-bit bus width: %d\n", err);
+			cam_periph_invalidate(periph);
+			return;
+		}
+		if (desired_bus_width == bus_width_1)
+			use_hs200 = false;
+	} else {
+		err = sdda_set_bus_width(periph, start_ccb, desired_bus_width);
+		if (err != MMC_ERR_NONE)
+			CAM_DEBUG(periph->path, CAM_DEBUG_PERIPH,
+			    ("Cannot set bus width to %s, err %d\n",
+			    bus_width_str(desired_bus_width), err));
 	}
 
 	hs200_clock = (int)sdda_hs200_clock;
