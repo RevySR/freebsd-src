@@ -53,13 +53,17 @@
 #define	K3_GPIO_BANK2_OFFSET	(2 * K3_GPIO_BANK_STRIDE)
 #define	K3_GPIO_BANK3_OFFSET	0x100
 #define	K3_GPIO_RESOURCE_BASE	0xd4019000
-#define	K3_GPIO_RESOURCE_SIZE	(K3_GPIO_BANK3_OFFSET + AP_MASK + \
-	K3_GPIO_REG_BYTES)
 #define	PIN_BIT(p)	(1U << ((p) % K3_GPIO_LINES_PER_BANK))
 #define	PRESETS		(GPIO_PIN_PRESET_LOW | GPIO_PIN_PRESET_HIGH)
 #define	PULLS		(GPIO_PIN_PULLUP | GPIO_PIN_PULLDOWN)
 
-static const uint16_t banks[] = {
+/* K1 interleaves three banks at each register. Bank 3 is separate. */
+#define	K1_GPIO_INTERLEAVE	3
+static const uint16_t k1_banks[] = {
+	0, K3_GPIO_REG_BYTES, 2 * K3_GPIO_REG_BYTES, K3_GPIO_BANK3_OFFSET
+};
+
+static const uint16_t k3_banks[] = {
 	0, K3_GPIO_BANK1_OFFSET, K3_GPIO_BANK2_OFFSET, K3_GPIO_BANK3_OFFSET
 };
 
@@ -70,6 +74,8 @@ struct k3gpio_irq {
 };
 
 struct k3gpio_softc {
+	const uint16_t *banks;
+	u_int stride;
 	struct resource *res, *irq;
 	struct mtx lock;
 	device_t bus, pinctrl;
@@ -160,7 +166,8 @@ k3gpio_flags(device_t dev, uint32_t pin, uint32_t *flags)
 			return (error);
 	}
 	*flags |= bus_read_4(sc->res,
-	    banks[pin / K3_GPIO_LINES_PER_BANK] + DIRECTION) & PIN_BIT(pin) ?
+	    sc->banks[pin / K3_GPIO_LINES_PER_BANK] +
+	    sc->stride * DIRECTION) & PIN_BIT(pin) ?
 	    GPIO_PIN_OUTPUT : GPIO_PIN_INPUT;
 	return (0);
 }
@@ -218,16 +225,16 @@ k3gpio_config_32(device_t dev, uint32_t first, uint32_t count, uint32_t *flags)
 	}
 
 	/* Preload output latches before switching the direction bits. */
-	off = banks[first / K3_GPIO_LINES_PER_BANK];
+	off = sc->banks[first / K3_GPIO_LINES_PER_BANK];
 	mtx_lock_spin(&sc->lock);
 	if (set != 0)
-		bus_write_4(sc->res, off + SET_OUT, set);
+		bus_write_4(sc->res, off + sc->stride * SET_OUT, set);
 	if (clear != 0)
-		bus_write_4(sc->res, off + CLEAR_OUT, clear);
+		bus_write_4(sc->res, off + sc->stride * CLEAR_OUT, clear);
 	if ((set | clear) != 0)
 		fence();
-	v = bus_read_4(sc->res, off + DIRECTION);
-	bus_write_4(sc->res, off + DIRECTION, (v & ~mask) | dir);
+	v = bus_read_4(sc->res, off + sc->stride * DIRECTION);
+	bus_write_4(sc->res, off + sc->stride * DIRECTION, (v & ~mask) | dir);
 	fence();
 	mtx_unlock_spin(&sc->lock);
 	return (0);
@@ -252,7 +259,7 @@ k3gpio_access_32(device_t dev, uint32_t first, uint32_t clear, uint32_t change,
 
 	if (first >= sc->npins || first % K3_GPIO_LINES_PER_BANK != 0)
 		return (EINVAL);
-	off = banks[first / K3_GPIO_LINES_PER_BANK];
+	off = sc->banks[first / K3_GPIO_LINES_PER_BANK];
 	mask = clear | change;
 	error = 0;
 	mtx_lock_spin(&sc->lock);
@@ -265,7 +272,7 @@ k3gpio_access_32(device_t dev, uint32_t first, uint32_t clear, uint32_t change,
 		if (set != 0 && set != mask)
 			error = EOPNOTSUPP;
 		else {
-			bus_write_4(sc->res, off + (set ? SET_OUT : CLEAR_OUT),
+			bus_write_4(sc->res, off + sc->stride * (set ? SET_OUT : CLEAR_OUT),
 			    mask);
 			fence();
 		}
@@ -282,7 +289,7 @@ k3gpio_get(device_t dev, uint32_t pin, unsigned int *val)
 	if (pin >= sc->npins)
 		return (EINVAL);
 	*val = (bus_read_4(sc->res,
-	    banks[pin / K3_GPIO_LINES_PER_BANK] + LEVEL) & PIN_BIT(pin)) != 0;
+	    sc->banks[pin / K3_GPIO_LINES_PER_BANK] + LEVEL) & PIN_BIT(pin)) != 0;
 	return (0);
 }
 
@@ -294,8 +301,8 @@ k3gpio_set(device_t dev, uint32_t pin, unsigned int val)
 	if (pin >= sc->npins)
 		return (EINVAL);
 	mtx_lock_spin(&sc->lock);
-	bus_write_4(sc->res, banks[pin / K3_GPIO_LINES_PER_BANK] +
-	    (val ? SET_OUT : CLEAR_OUT), PIN_BIT(pin));
+	bus_write_4(sc->res, sc->banks[pin / K3_GPIO_LINES_PER_BANK] +
+	    sc->stride * (val ? SET_OUT : CLEAR_OUT), PIN_BIT(pin));
 	fence();
 	mtx_unlock_spin(&sc->lock);
 	return (0);
@@ -309,11 +316,12 @@ k3gpio_toggle(device_t dev, uint32_t pin)
 
 	if (pin >= sc->npins)
 		return (EINVAL);
-	off = banks[pin / K3_GPIO_LINES_PER_BANK];
+	off = sc->banks[pin / K3_GPIO_LINES_PER_BANK];
 	bit = PIN_BIT(pin);
 	mtx_lock_spin(&sc->lock);
-	bus_write_4(sc->res, off + ((bus_read_4(sc->res, off + LEVEL) & bit) ?
-	    CLEAR_OUT : SET_OUT), bit);
+	bus_write_4(sc->res, off + sc->stride *
+	    ((bus_read_4(sc->res, off + LEVEL) & bit) ? CLEAR_OUT : SET_OUT),
+	    bit);
 	fence();
 	mtx_unlock_spin(&sc->lock);
 	return (0);
@@ -383,11 +391,11 @@ k3gpio_mask(device_t dev, struct intr_irqsrc *isrc, bool on)
 	struct k3gpio_irq *line = (struct k3gpio_irq *)isrc;
 	uint32_t bit, off, mask;
 
-	off = banks[line->pin / K3_GPIO_LINES_PER_BANK];
+	off = sc->banks[line->pin / K3_GPIO_LINES_PER_BANK];
 	bit = PIN_BIT(line->pin);
 	mtx_lock_spin(&sc->lock);
-	mask = bus_read_4(sc->res, off + AP_MASK);
-	bus_write_4(sc->res, off + AP_MASK, on ? mask | bit : mask & ~bit);
+	mask = bus_read_4(sc->res, off + sc->stride * AP_MASK);
+	bus_write_4(sc->res, off + sc->stride * AP_MASK, on ? mask | bit : mask & ~bit);
 	fence();
 	mtx_unlock_spin(&sc->lock);
 }
@@ -420,14 +428,14 @@ k3gpio_setup(device_t dev, struct intr_irqsrc *isrc, struct resource *res,
 		return (EINVAL);
 	if (isrc->isrc_handlers != 0)
 		return (mode == line->mode ? 0 : EBUSY);
-	off = banks[pin / K3_GPIO_LINES_PER_BANK];
+	off = sc->banks[pin / K3_GPIO_LINES_PER_BANK];
 	bit = PIN_BIT(pin);
 	line->mode = mode;
-	bus_write_4(sc->res, off + (mode == GPIO_INTR_EDGE_FALLING ?
+	bus_write_4(sc->res, off + sc->stride * (mode == GPIO_INTR_EDGE_FALLING ?
 	    CLEAR_RISE : SET_RISE), bit);
-	bus_write_4(sc->res, off + (mode == GPIO_INTR_EDGE_RISING ?
+	bus_write_4(sc->res, off + sc->stride * (mode == GPIO_INTR_EDGE_RISING ?
 	    CLEAR_FALL : SET_FALL), bit);
-	bus_write_4(sc->res, off + EDGE_STATUS, bit);
+	bus_write_4(sc->res, off + sc->stride * EDGE_STATUS, bit);
 	fence();
 	return (0);
 }
@@ -441,11 +449,11 @@ k3gpio_teardown(device_t dev, struct intr_irqsrc *isrc, struct resource *res,
 	uint32_t off, bit;
 
 	if (isrc->isrc_handlers == 0) {
-		off = banks[line->pin / K3_GPIO_LINES_PER_BANK];
+		off = sc->banks[line->pin / K3_GPIO_LINES_PER_BANK];
 		bit = PIN_BIT(line->pin);
-		bus_write_4(sc->res, off + CLEAR_RISE, bit);
-		bus_write_4(sc->res, off + CLEAR_FALL, bit);
-		bus_write_4(sc->res, off + EDGE_STATUS, bit);
+		bus_write_4(sc->res, off + sc->stride * CLEAR_RISE, bit);
+		bus_write_4(sc->res, off + sc->stride * CLEAR_FALL, bit);
+		bus_write_4(sc->res, off + sc->stride * EDGE_STATUS, bit);
 		fence();
 		line->mode = 0;
 	}
@@ -467,12 +475,12 @@ k3gpio_intr(void *arg)
 	uint32_t i, off, active, bit;
 
 	for (i = 0; i < sc->npins / K3_GPIO_LINES_PER_BANK; i++) {
-		off = banks[i];
-		active = bus_read_4(sc->res, off + EDGE_STATUS) &
-		    bus_read_4(sc->res, off + AP_MASK);
+		off = sc->banks[i];
+		active = bus_read_4(sc->res, off + sc->stride * EDGE_STATUS) &
+		    bus_read_4(sc->res, off + sc->stride * AP_MASK);
 		if (active == 0)
 			continue;
-		bus_write_4(sc->res, off + EDGE_STATUS, active);
+		bus_write_4(sc->res, off + sc->stride * EDGE_STATUS, active);
 		fence();
 		while (active != 0) {
 			bit = ffs(active) - 1;
@@ -489,10 +497,14 @@ static int
 k3gpio_probe(device_t dev)
 {
 
-	if (!ofw_bus_status_okay(dev) ||
-	    !ofw_bus_is_compatible(dev, "spacemit,k3-gpio"))
+	if (!ofw_bus_status_okay(dev))
 		return (ENXIO);
-	device_set_desc(dev, "SpacemiT K3 GPIO controller");
+	if (ofw_bus_is_compatible(dev, "spacemit,k1-gpio"))
+		device_set_desc(dev, "SpacemiT K1 GPIO controller");
+	else if (ofw_bus_is_compatible(dev, "spacemit,k3-gpio"))
+		device_set_desc(dev, "SpacemiT K3 GPIO controller");
+	else
+		return (ENXIO);
 	return (BUS_PROBE_DEFAULT);
 }
 
@@ -500,7 +512,7 @@ k3gpio_probe(device_t dev)
 static phandle_t
 k3gpio_ranges(device_t dev)
 {
-	pcell_t ranges[nitems(banks)][K3_GPIO_RANGE_CELLS];
+	pcell_t ranges[K3_GPIO_BANK_COUNT][K3_GPIO_RANGE_CELLS];
 	phandle_t node;
 	u_int i;
 
@@ -508,7 +520,7 @@ k3gpio_ranges(device_t dev)
 	if (OF_getencprop(node, "gpio-ranges", ranges[0], sizeof(ranges)) !=
 	    sizeof(ranges) || ranges[0][K3_GPIO_RANGE_XREF] == 0)
 		return (0);
-	for (i = 0; i < nitems(banks); i++) {
+	for (i = 0; i < K3_GPIO_BANK_COUNT; i++) {
 		if (ranges[i][K3_GPIO_RANGE_XREF] !=
 		    ranges[0][K3_GPIO_RANGE_XREF] ||
 		    ranges[i][K3_GPIO_RANGE_GPIO_OFFSET] != i ||
@@ -520,26 +532,28 @@ k3gpio_ranges(device_t dev)
 	}
 	node = OF_node_from_xref(ranges[0][K3_GPIO_RANGE_XREF]);
 	if (node == ranges[0][K3_GPIO_RANGE_XREF] ||
-	    !ofw_bus_node_is_compatible(node, "spacemit,k3-pinctrl"))
+	    (!ofw_bus_node_is_compatible(node, "spacemit,k3-pinctrl") &&
+	    !ofw_bus_node_is_compatible(node, "spacemit,k1-pinctrl")))
 		return (0);
 	return (ranges[0][K3_GPIO_RANGE_XREF]);
 }
 
 static struct resource *
-k3gpio_alloc_regs(device_t dev, phandle_t pinctrl)
+k3gpio_alloc_regs(device_t dev, phandle_t pinctrl, u_int stride)
 {
 	struct resource *res;
 	rman_res_t start, count, size;
 
 	/*
-	 * Some K3 trees describe all four banks but end the resource at
+	 * Some K1 and K3 trees describe all four banks but end the resource at
 	 * the start of bank 3.  Reserve through its AP interrupt mask.
 	 * If the bus cannot supply the full range, use the original one.
 	 */
 	if (pinctrl != 0 && bus_get_resource(dev, SYS_RES_MEMORY, 0, &start,
 	    &count) == 0 && start == K3_GPIO_RESOURCE_BASE &&
 	    count == K3_GPIO_BANK3_OFFSET) {
-		size = K3_GPIO_RESOURCE_SIZE;
+		size = K3_GPIO_BANK3_OFFSET + stride * AP_MASK +
+		    K3_GPIO_REG_BYTES;
 		if (bus_set_resource(dev, SYS_RES_MEMORY, 0, start, size) == 0) {
 			res = bus_alloc_resource_any(dev, SYS_RES_MEMORY, 0,
 			    RF_ACTIVE);
@@ -560,15 +574,22 @@ k3gpio_attach(device_t dev)
 	phandle_t xref;
 	int error, i;
 
+	if (ofw_bus_is_compatible(dev, "spacemit,k1-gpio")) {
+		sc->banks = k1_banks;
+		sc->stride = K1_GPIO_INTERLEAVE;
+	} else {
+		sc->banks = k3_banks;
+		sc->stride = 1;
+	}
 	xref = k3gpio_ranges(dev);
 	if (xref != 0)
 		sc->pinctrl = OF_device_from_xref(xref);
-	sc->res = k3gpio_alloc_regs(dev, xref);
+	sc->res = k3gpio_alloc_regs(dev, xref, sc->stride);
 	if (sc->res == NULL)
 		return (ENXIO);
 	/* Only expose banks entirely covered by the assigned resource. */
-	for (i = 0; i < nitems(banks); i++) {
-		if (banks[i] + AP_MASK + K3_GPIO_REG_BYTES >
+	for (i = 0; i < K3_GPIO_BANK_COUNT; i++) {
+		if (sc->banks[i] + sc->stride * AP_MASK + K3_GPIO_REG_BYTES >
 		    rman_get_size(sc->res))
 			break;
 		sc->npins += K3_GPIO_LINES_PER_BANK;
@@ -597,7 +618,7 @@ k3gpio_attach(device_t dev)
 	if (sc->irq == NULL)
 		goto destroy;
 	for (i = 0; i < sc->npins / K3_GPIO_LINES_PER_BANK; i++)
-		bus_write_4(sc->res, banks[i] + AP_MASK, 0);
+		bus_write_4(sc->res, sc->banks[i] + sc->stride * AP_MASK, 0);
 	fence();
 	for (i = 0; i < sc->npins; i++) {
 		sc->lines[i].pin = i;
