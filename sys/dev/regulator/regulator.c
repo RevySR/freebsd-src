@@ -1191,9 +1191,9 @@ regulator_parse_ofw_stdparam(device_t pdev, phandle_t node,
 
 	rv = OF_getencprop(node, "vin-supply", &supply_xref,
 	    sizeof(supply_xref));
-	if (rv >=  0) {
-		rv = OF_getprop_alloc(supply_xref, "regulator-name",
-		    (void **)&def->parent_name);
+	if (rv == sizeof(supply_xref) && supply_xref > 0) {
+		rv = OF_getprop_alloc(OF_node_from_xref(supply_xref),
+		    "regulator-name", (void **)&def->parent_name);
 		if (rv <= 0)
 			def->parent_name = NULL;
 	}
