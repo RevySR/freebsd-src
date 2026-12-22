@@ -32,7 +32,7 @@
 #include <dev/syscon/syscon.h>
 #include <dt-bindings/phy/phy.h>
 
-#include "k3_pcie.h"
+#include "spacemit_pcie.h"
 #include "pcib_if.h"
 #include "syscon_if.h"
 
@@ -56,6 +56,12 @@
 #define	 K3_AWCACHE_MASK	(0xfU << 11)
 #define	K3_PCIE_CAP		0x70
 #define	K3_LINK_CAP_L1		(2U << 10)
+#define	K1_ROOT_ID		0x0001201f
+#define	K1_DEVICE_TYPE_RC	(1U << 31)
+#define	K1_RC_PERST		(1U << 12)
+#define	K1_IGNORE_PERST		(1U << 2)
+#define	K1_PCIE_LANES		2
+#define	K1_PCIE_GEN2		2
 #define	K3_ROOT_ID		0x0002201f
 #define	K3_PCIE_PHY_SPEC_CELLS	3
 #define	K3_PCIE_PHY_SPEC_XREF	0
@@ -77,30 +83,7 @@
 
 static char *const k3pcie_names[] = { "dbi", "mstr", "slv" };
 
-struct k3pcie_softc {
-	struct generic_pcie_fdt_softc host;
-	struct resource *dbi;
-	struct resource *dbi2;
-	struct resource *atu;
-	struct resource *cfg;
-	struct resource *link;
-	struct mtx lock;
-	struct syscon *apmu;
-	regulator_t supply;
-	clk_t clks[nitems(k3pcie_names)];
-	hwreset_t resets[nitems(k3pcie_names)];
-	phy_t phys[K3_PHY_GROUPS];
-	u_int nphys;
-	u_int phys_on;
-	u_int clocks_on;
-	u_int port;
-	u_int width;
-	u_int speed;
-	bool started;
-	bool supply_on;
-	bool suspended;
-	bool had_link;
-};
+CTASSERT(nitems(k3pcie_names) == SPACEMIT_PCIE_CLOCKS);
 
 static int
 k3pcie_probe(device_t dev)
@@ -172,15 +155,19 @@ k3pcie_resources(device_t dev)
 	sc->port = args[1];
 	if (sc->port == 0)
 		return (EINVAL);
-	if (OF_getencprop(node, "num-lanes", &sc->width, sizeof(sc->width)) !=
-	    sizeof(sc->width) || sc->width == 0 || sc->width > K3_PCIE_MAX_LANES ||
-	    !powerof2(sc->width))
+	if ((!sc->k1 || OF_hasprop(node, "num-lanes")) &&
+	    OF_getencprop(node, "num-lanes", &sc->width, sizeof(sc->width)) !=
+	    sizeof(sc->width))
 		return (EINVAL);
-	sc->speed = K3_PCIE_GEN3;
+	if (sc->width == 0 || !powerof2(sc->width) ||
+	    sc->width > (sc->k1 ? K1_PCIE_LANES : K3_PCIE_MAX_LANES))
+		return (EINVAL);
+	sc->speed = sc->k1 ? K1_PCIE_GEN2 : K3_PCIE_GEN3;
 	if (OF_hasprop(node, "max-link-speed") &&
 	    (OF_getencprop(node, "max-link-speed", &sc->speed,
 	    sizeof(sc->speed)) != sizeof(sc->speed) ||
-	    sc->speed == 0 || sc->speed > K3_PCIE_GEN3))
+	    sc->speed == 0 ||
+	    sc->speed > (sc->k1 ? K1_PCIE_GEN2 : K3_PCIE_GEN3)))
 		return (EINVAL);
 
 	for (child = OF_child(node); child > 0; child = OF_peer(child))
@@ -189,7 +176,11 @@ k3pcie_resources(device_t dev)
 			break;
 	if (child <= 0)
 		return (ENXIO);
-	error = k3pcie_get_phys(dev, child);
+	if (sc->k1) {
+		sc->nphys = 1;
+		error = phy_get_by_ofw_idx(dev, child, 0, &sc->phys[0]);
+	} else
+		error = k3pcie_get_phys(dev, child);
 	if (error != 0)
 		return (error);
 	error = regulator_get_by_ofw_property(dev, child, "vpcie3v3-supply",
@@ -216,8 +207,11 @@ k3pcie_power_down(struct k3pcie_softc *sc)
 {
 	int error, i;
 
-	error = SYSCON_MODIFY_4(sc->apmu, sc->port + K3_PORT_CONTROL,
-	    K3_PERST_N, K3_PERST_OUTPUT | K3_IGNORE_PERST);
+	if (sc->k1)
+		error = SYSCON_MODIFY_4(sc->apmu, sc->port, 0, K1_RC_PERST);
+	else
+		error = SYSCON_MODIFY_4(sc->apmu, sc->port + K3_PORT_CONTROL,
+		    K3_PERST_N, K3_PERST_OUTPUT | K3_IGNORE_PERST);
 	if (error != 0)
 		return (error);
 	error = SYSCON_MODIFY_4(sc->apmu, sc->port, K3_APMU_LTSSM,
@@ -318,13 +312,26 @@ k3pcie_power_up(struct k3pcie_softc *sc)
 	for (i = 0; i < nitems(sc->resets); i++)
 		if ((error = hwreset_deassert(sc->resets[i])) != 0)
 			return (error);
+	if (sc->k1 && sc->started) {
+		error = SYSCON_MODIFY_4(sc->apmu, ctl, 0, K1_IGNORE_PERST);
+		if (error != 0)
+			return (error);
+		error = SYSCON_MODIFY_4(sc->apmu, sc->port, 0, K1_RC_PERST);
+		if (error != 0)
+			return (error);
+		(void)SYSCON_READ_4(sc->apmu, sc->port);
+		DELAY(K3_PCIE_PERST_DELAY_US);
+	}
 	error = SYSCON_MODIFY_4(sc->apmu, sc->port, K3_APMU_HOLD_PHY,
-	    K3_APMU_AUX_POWER);
+	    K3_APMU_AUX_POWER | (sc->k1 ? K1_DEVICE_TYPE_RC : 0));
 	if (error != 0)
 		return (error);
 	reg = SYSCON_READ_4(sc->apmu, sc->port);
 	if ((reg & (K3_APMU_CLOCKS | K3_APMU_HOLD_PHY)) != K3_APMU_CLOCKS)
 		return (EIO);
+	/* Avoid restarting the PLL of an active firmware link. */
+	if (sc->k1 && !sc->started)
+		return (0);
 	while (sc->phys_on < sc->nphys) {
 		error = phy_enable(sc->phys[sc->phys_on]);
 		if (error != 0)
@@ -332,7 +339,7 @@ k3pcie_power_up(struct k3pcie_softc *sc)
 		sc->phys_on++;
 	}
 
-	if (sc->started) {
+	if (sc->started && !sc->k1) {
 		/* Keep PERST# asserted for T_PVPERL after power stabilizes. */
 		error = SYSCON_MODIFY_4(sc->apmu, ctl, K3_PERST_N,
 		    K3_IGNORE_PERST | K3_PERST_OUTPUT);
@@ -515,11 +522,14 @@ k3pcie_setup_root(struct k3pcie_softc *sc)
 	bus_write_4(dbi, DW_MISC_CONTROL_1, misc | DBI_RO_WR_EN);
 	fence();
 	if (sc->started) {
-		bus_write_4(dbi, PCIR_VENDOR, K3_ROOT_ID);
+		bus_write_4(dbi, PCIR_VENDOR,
+		    sc->k1 ? K1_ROOT_ID : K3_ROOT_ID);
 		bus_write_2(dbi, PCIR_SUBCLASS,
 		    (PCIC_BRIDGE << 8) | PCIS_BRIDGE_PCI);
-		bus_write_4(sc->dbi2, PCIR_BAR(0), 0);
-		bus_write_4(sc->dbi2, PCIR_BAR(1), 0);
+		if (sc->dbi2 != NULL) {
+			bus_write_4(sc->dbi2, PCIR_BAR(0), 0);
+			bus_write_4(sc->dbi2, PCIR_BAR(1), 0);
+		}
 
 		/* Link mode is encoded, while the Gen2 lane count is literal. */
 		mode = 2 * sc->width - 1;
@@ -531,11 +541,13 @@ k3pcie_setup_root(struct k3pcie_softc *sc)
 		val &= ~GEN2_CTRL_NUM_OF_LANES(~0);
 		val |= GEN2_CTRL_NUM_OF_LANES(sc->width);
 		bus_write_4(dbi, DW_GEN2_CTRL, val);
-		val = bus_read_4(dbi, K3_GEN3_EQ_CONTROL);
-		bus_write_4(dbi, K3_GEN3_EQ_CONTROL,
-		    (val & ~K3_PRESET_MASK) | K3_PRESET_7);
+		if (!sc->k1) {
+			val = bus_read_4(dbi, K3_GEN3_EQ_CONTROL);
+			bus_write_4(dbi, K3_GEN3_EQ_CONTROL,
+			    (val & ~K3_PRESET_MASK) | K3_PRESET_7);
+		}
 	}
-	/* Do not advertise ASPM L1 on K3 root ports. */
+	/* Do not advertise ASPM L1 on these root ports. */
 	val = bus_read_4(dbi, K3_PCIE_CAP + PCIER_LINK_CAP);
 	val &= ~K3_LINK_CAP_L1;
 	if (sc->started) {
@@ -543,9 +555,11 @@ k3pcie_setup_root(struct k3pcie_softc *sc)
 		val |= (sc->width << 4) | sc->speed;
 	}
 	bus_write_4(dbi, K3_PCIE_CAP + PCIER_LINK_CAP, val);
-	/* Writes to IMSIC files require the cacheable AXI attribute. */
-	val = bus_read_4(dbi, K3_COHERENCY_CTRL3);
-	bus_write_4(dbi, K3_COHERENCY_CTRL3, val | K3_AWCACHE_MASK);
+	if (!sc->k1) {
+		/* Writes to IMSIC files require the cacheable AXI attribute. */
+		val = bus_read_4(dbi, K3_COHERENCY_CTRL3);
+		bus_write_4(dbi, K3_COHERENCY_CTRL3, val | K3_AWCACHE_MASK);
+	}
 	fence();
 	bus_write_4(dbi, DW_MISC_CONTROL_1, misc);
 
@@ -577,8 +591,11 @@ k3pcie_train(device_t dev)
 	uint32_t val;
 	int error, i;
 
-	error = SYSCON_MODIFY_4(sc->apmu, sc->port + K3_PORT_CONTROL, 0,
-	    K3_PERST_N | K3_PERST_OUTPUT);
+	if (sc->k1)
+		error = SYSCON_MODIFY_4(sc->apmu, sc->port, K1_RC_PERST, 0);
+	else
+		error = SYSCON_MODIFY_4(sc->apmu, sc->port + K3_PORT_CONTROL,
+		    0, K3_PERST_N | K3_PERST_OUTPUT);
 	if (error != 0)
 		return (error);
 	fence();
@@ -594,7 +611,7 @@ k3pcie_train(device_t dev)
 	for (i = 0; i < K3_PCIE_TRAIN_POLL_COUNT; i++) {
 		val = bus_read_4(sc->link, K3_LINK_STATUS);
 		if ((val & K3_LINK_UP) == K3_LINK_UP &&
-		    K3_LTSSM_STATE(val) == K3_LTSSM_L0) {
+		    (sc->k1 || K3_LTSSM_STATE(val) == K3_LTSSM_L0)) {
 			/* Allow the endpoint to accept configuration requests. */
 			DELAY(K3_PCIE_PERST_DELAY_US);
 			return (0);
@@ -635,6 +652,8 @@ k3pcie_resume(device_t dev)
 		k3pcie_power_down(sc);
 		return (error);
 	}
+	if (sc->restore_msi != NULL)
+		sc->restore_msi(dev);
 	mtx_lock_spin(&sc->lock);
 	sc->suspended = false;
 	mtx_unlock_spin(&sc->lock);
@@ -664,8 +683,8 @@ k3pcie_suspend(device_t dev)
 	return (error);
 }
 
-static int
-k3pcie_detach(device_t dev)
+int
+spacemit_pcie_detach(device_t dev)
 {
 	struct k3pcie_softc *sc = device_get_softc(dev);
 	int error;
@@ -690,8 +709,8 @@ k3pcie_detach(device_t dev)
 	return (0);
 }
 
-static int
-k3pcie_attach(device_t dev)
+int
+spacemit_pcie_attach(device_t dev)
 {
 	struct k3pcie_softc *sc = device_get_softc(dev);
 	struct resource **regs[] = {
@@ -716,6 +735,8 @@ k3pcie_attach(device_t dev)
 		return (EINVAL);
 	mtx_init(&sc->lock, "K3 PCIe", NULL, MTX_SPIN);
 	for (i = 0; i < nitems(regs); i++) {
+		if (sc->k1 && regs[i] == &sc->dbi2)
+			continue;
 		error = ofw_bus_find_string_index(node, "reg-names", names[i],
 		    &rid);
 		if (error != 0)
@@ -729,7 +750,7 @@ k3pcie_attach(device_t dev)
 	}
 	error = EINVAL;
 	if (rman_get_size(sc->dbi) <= PCIE_REGMAX ||
-	    rman_get_size(sc->dbi2) < PCIR_BAR(1) + 4 ||
+	    (!sc->k1 && rman_get_size(sc->dbi2) < PCIR_BAR(1) + 4) ||
 	    rman_get_size(sc->cfg) <= PCIE_REGMAX ||
 	    (rman_get_start(sc->cfg) & PCIE_REGMAX) != 0 ||
 	    rman_get_size(sc->atu) < DW_IATU_UR_STEP ||
@@ -770,7 +791,6 @@ k3pcie_attach(device_t dev)
 		error = ENXIO;
 		goto destroy;
 	}
-	bus_attach_children(dev);
 	return (0);
 destroy:
 	if (sc->started || sc->phys_on != 0 || sc->clocks_on != 0)
@@ -785,10 +805,21 @@ fail:
 	return (error);
 }
 
+static int
+k3pcie_attach(device_t dev)
+{
+	int error;
+
+	error = spacemit_pcie_attach(dev);
+	if (error == 0)
+		bus_attach_children(dev);
+	return (error);
+}
+
 static device_method_t k3pcie_methods[] = {
 	DEVMETHOD(device_probe,		k3pcie_probe),
 	DEVMETHOD(device_attach,	k3pcie_attach),
-	DEVMETHOD(device_detach,	k3pcie_detach),
+	DEVMETHOD(device_detach,	spacemit_pcie_detach),
 	DEVMETHOD(device_suspend,	k3pcie_suspend),
 	DEVMETHOD(device_resume,	k3pcie_resume),
 	DEVMETHOD(device_shutdown,	bus_generic_shutdown),
