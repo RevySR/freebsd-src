@@ -26,6 +26,13 @@
 #define	REMOTE_LO	0x10
 #define	REMOTE_U_HI	0x31
 #define	REMOTE_U_LO	0x32
+#define	ALERT_STATUS	0x02
+#define	 ALERT_LOCAL_HI	(1U << 6)
+#define	 ALERT_REMOTE_HI	(1U << 4)
+#define	 ALERT_REMOTE_LO	(1U << 3)
+#define	 ALERT_FAULT	(1U << 2)
+#define	 ALERT_CRIT	(1U << 1)
+#define	 ALERT_TACH	(1U << 0)
 #define	CONFIG		0x03
 #define	 CONFIG_STANDBY	(1U << 6)
 #define	 CONFIG_TACH	(1U << 2)
@@ -712,6 +719,28 @@ out:
 }
 
 static int
+ctf_alarms(SYSCTL_HANDLER_ARGS)
+{
+	device_t dev = arg1;
+	struct ctf_softc *sc = device_get_softc(dev);
+	uint8_t status;
+	int alarms, error;
+
+	/* Reading the register acknowledges latched alarms. */
+	alarms = 0;
+	if (req->oldptr != NULL && req->oldlen >= sizeof(alarms)) {
+		sx_xlock(&sc->lock);
+		error = ctf_read_byte(dev, ALERT_STATUS, &status);
+		sx_xunlock(&sc->lock);
+		if (error != 0)
+			return (error);
+		alarms = status & (ALERT_LOCAL_HI | ALERT_REMOTE_HI |
+		    ALERT_REMOTE_LO | ALERT_FAULT | ALERT_CRIT | ALERT_TACH);
+	}
+	return (sysctl_handle_int(oidp, &alarms, 0, req));
+}
+
+static int
 ctf_probe(device_t dev)
 {
 
@@ -755,6 +784,11 @@ ctf_attach(device_t dev)
 	ctx = &sc->sysctls;
 	sysctl_ctx_init(ctx);
 	tree = SYSCTL_CHILDREN(device_get_sysctl_tree(dev));
+	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "alarms",
+	    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE | CTLFLAG_SKIP, dev, 0,
+	    ctf_alarms, "I", "Latched alarms (read clears): bit 0 fan, "
+	    "1 critical, 2 diode fault, 3 remote low, 4 remote high, "
+	    "6 local high");
 	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "update_interval",
 	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, dev, 0,
 	    ctf_interval, "I", "Conversion interval in milliseconds");
