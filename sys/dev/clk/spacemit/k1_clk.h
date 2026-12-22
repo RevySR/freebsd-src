@@ -94,12 +94,8 @@
 	.fc_mask =  1 <<_fc_bit,				\
 }
 
-#define K1_RESET(_id, _reg, _assert_bit, _deassert_bit)	\
-	[_id] = {					\
-	.reg = _reg,					\
-	.assert_mask = (1 << _assert_bit),		\
-	.deassert_mask = (1 << _deassert_bit),		\
-}
+#define K1_RESET(_id, _reg, _bit) \
+	[_id] = { .reg = (_reg), .mask = 1U << (_bit) }
 
 struct k1_clk_def {
 	struct clknode_init_def	clkdef;
@@ -117,8 +113,7 @@ struct k1_clk_def {
 
 struct k1_reset_def {
 	uint32_t reg;
-	uint32_t assert_mask;
-	uint32_t deassert_mask;
+	uint32_t mask;
 };
 
 struct k1_clkdev_softc {

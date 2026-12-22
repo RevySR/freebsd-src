@@ -64,13 +64,11 @@ K1_CLK_DIV_MUX_GATE(sdh2_clk, CLK_SDH2, K1_SDH2_CLK_RES_CTRL,
 };
 
 static const struct k1_reset_def apmu_resets[] = {
-K1_RESET(RESET_SDH_AXI, K1_SDH0_CLK_RES_CTRL, 0, 3),
-K1_RESET(RESET_SDH0, K1_SDH0_CLK_RES_CTRL, 0, 1),
-K1_RESET(RESET_SDH1, K1_SDH1_CLK_RES_CTRL, 0, 1),
-K1_RESET(RESET_SDH2, K1_SDH2_CLK_RES_CTRL, 0, 1),
+K1_RESET(RESET_SDH_AXI, K1_SDH0_CLK_RES_CTRL, 0),
+K1_RESET(RESET_SDH0, K1_SDH0_CLK_RES_CTRL, 1),
+K1_RESET(RESET_SDH1, K1_SDH1_CLK_RES_CTRL, 1),
+K1_RESET(RESET_SDH2, K1_SDH2_CLK_RES_CTRL, 1),
 };
-
-#define K1_APMU_NRESETS (RESET_SDH2 + 1);
 
 static int
 k1_apmu_probe(device_t dev)
@@ -95,7 +93,7 @@ k1_apmu_attach(device_t dev)
 	sc->nclks = nitems(apmu_clks);
 
 	sc->resets = apmu_resets;
-	sc->nresets = K1_APMU_NRESETS;
+	sc->nresets = nitems(apmu_resets);
 
 	return (k1_clk_attach(dev));
 }

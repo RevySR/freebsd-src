@@ -146,18 +146,18 @@ k1_clkdev_reset_assert(device_t dev, intptr_t id, bool assert)
 
 	sc = device_get_softc(dev);
 
-	if (id >= sc->nresets)
-		return (0);
+	if (id < 0 || id >= sc->nresets)
+		return (EINVAL);
 	rdef = &sc->resets[id];
-	if (rdef->reg == 0)
-		return (0);
+	if (rdef->mask == 0)
+		return (EINVAL);
 
 	mtx_lock(&sc->mtx);
 	val = READ4(sc, rdef->reg);
 	if (assert)
-		val |= rdef->assert_mask;
+		val &= ~rdef->mask;
 	else
-		val &= ~rdef->deassert_mask;
+		val |= rdef->mask;
 	WRITE4(sc, rdef->reg, val);
 	mtx_unlock(&sc->mtx);
 
