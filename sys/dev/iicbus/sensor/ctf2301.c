@@ -29,9 +29,16 @@
 #define	CONFIG		0x03
 #define	 CONFIG_STANDBY	(1U << 6)
 #define	 CONFIG_TACH	(1U << 2)
+#define	LOCAL_MAX_HI	0x05
+#define	LOCAL_MAX_LO	0x06
+#define	REMOTE_MAX_HI	0x07
+#define	REMOTE_MAX_LO	0x13
+#define	REMOTE_MIN_HI	0x08
+#define	REMOTE_MIN_LO	0x14
 #define	ENHANCED	0x45
 #define	 LUT_HIGH_RES	(1U << 5)
 #define	 PWM_HIGH_RES	(1U << 4)
+#define	 UNSIGNED_HIGH	(1U << 3)
 #define	TACH_LO		0x46
 #define	TACH_HI		0x47
 #define	TACH_LIMIT_LO	0x48
@@ -53,6 +60,9 @@
 #define	PWM_MODE_MANUAL	1
 #define	PWM_MODE_AUTO	2
 #define	CTF_ZERO_MK	273150	/* Zero degrees Celsius in millikelvin. */
+#define	CTF_DEGREE	256	/* Temperature register units per degree. */
+#define	LOCAL_STEP	(CTF_DEGREE / 16)
+#define	REMOTE_STEP	(CTF_DEGREE / 8)
 
 /* A two-pulse fan is measured over one revolution at 90 kHz. */
 #define	TACH_PER_MIN	(90000 * 60)
@@ -496,6 +506,15 @@ ctf_add_curve(device_t dev, struct sysctl_ctx_list *ctx,
 }
 
 static int
+ctf_millicelsius(int raw)
+{
+	int bias;
+
+	bias = raw < 0 ? -CTF_DEGREE / 2 : CTF_DEGREE / 2;
+	return ((raw * 1000 + bias) / CTF_DEGREE);
+}
+
+static int
 ctf_temperature(SYSCTL_HANDLER_ARGS)
 {
 	device_t dev = arg1;
@@ -504,27 +523,83 @@ ctf_temperature(SYSCTL_HANDLER_ARGS)
 	int error, raw, temp;
 
 	sx_xlock(&sc->lock);
-	if (arg2 == 0) {
+	if (arg2 == LOCAL_HI) {
 		error = ctf_read(dev, LOCAL_HI, LOCAL_LO, &v);
 		if (error == 0)
-			raw = (int16_t)(v & 0xfff0);
+			raw = (int16_t)rounddown2(v, LOCAL_STEP);
 	} else {
 		error = ctf_read(dev, REMOTE_U_HI, REMOTE_U_LO, &v);
 		if (error == 0) {
 			/* Negative temperatures need the signed register. */
 			if (v == 0) {
 				error = ctf_read(dev, REMOTE_HI, REMOTE_LO, &v);
-				raw = (int16_t)(v & 0xffe0);
+				raw = (int16_t)rounddown2(v, REMOTE_STEP);
 			} else
-				raw = v & 0xffe0;
+				raw = rounddown2(v, REMOTE_STEP);
 		}
 	}
 	sx_xunlock(&sc->lock);
 	if (error != 0)
 		return (error);
 	/* IK3 takes thousandths of a kelvin. */
-	temp = CTF_ZERO_MK + (raw * 1000 + (raw < 0 ? -128 : 128)) / 256;
+	temp = CTF_ZERO_MK + ctf_millicelsius(raw);
 	return (sysctl_handle_int(oidp, &temp, 0, req));
+}
+
+static int
+ctf_limit(SYSCTL_HANDLER_ARGS)
+{
+	device_t dev = arg1;
+	struct ctf_softc *sc = device_get_softc(dev);
+	int64_t mc;
+	int error, raw, step, value;
+	uint16_t v;
+	uint8_t enhanced, lo;
+	bool unsigned_format;
+
+	step = REMOTE_STEP;
+	unsigned_format = false;
+	sx_xlock(&sc->lock);
+	switch (arg2) {
+	case LOCAL_MAX_HI:
+		lo = LOCAL_MAX_LO;
+		step = LOCAL_STEP;
+		break;
+	case REMOTE_MIN_HI:
+		lo = REMOTE_MIN_LO;
+		break;
+	case REMOTE_MAX_HI:
+		lo = REMOTE_MAX_LO;
+		error = ctf_read_byte(dev, ENHANCED, &enhanced);
+		if (error != 0)
+			goto out;
+		unsigned_format = (enhanced & UNSIGNED_HIGH) != 0;
+		break;
+	default:
+		error = EINVAL;
+		goto out;
+	}
+	error = ctf_read(dev, arg2, lo, &v);
+	if (error != 0)
+		goto out;
+	v = rounddown2(v, step);
+	value = CTF_ZERO_MK + ctf_millicelsius(unsigned_format ? v : (int16_t)v);
+	error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		goto out;
+
+	mc = (int64_t)value - CTF_ZERO_MK;
+	raw = (mc * (CTF_DEGREE / step) + (mc < 0 ? -500 : 500)) / 1000;
+	if (raw < (unsigned_format ? 0 : INT16_MIN / step) ||
+	    raw > (unsigned_format ? UINT16_MAX : INT16_MAX) / step) {
+		error = ERANGE;
+		goto out;
+	}
+	v = raw * step;
+	error = ctf_write_pair(dev, arg2, lo, v >> 8, v & 0xff);
+out:
+	sx_xunlock(&sc->lock);
+	return (error);
 }
 
 static int
@@ -572,11 +647,20 @@ ctf_attach(device_t dev)
 	sysctl_ctx_init(ctx);
 	tree = SYSCTL_CHILDREN(device_get_sysctl_tree(dev));
 	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "local",
-	    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, dev, 0,
+	    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, dev, LOCAL_HI,
 	    ctf_temperature, "IK3", "Local temperature");
 	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "remote",
-	    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, dev, 1,
+	    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, dev, REMOTE_HI,
 	    ctf_temperature, "IK3", "Remote diode temperature");
+	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "local_max",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, dev, LOCAL_MAX_HI,
+	    ctf_limit, "IK3", "Local high temperature limit");
+	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "remote_max",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, dev, REMOTE_MAX_HI,
+	    ctf_limit, "IK3", "Remote high temperature limit");
+	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "remote_min",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, dev, REMOTE_MIN_HI,
+	    ctf_limit, "IK3", "Remote low temperature limit");
 	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "pwm",
 	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, dev, PWM_VALUE,
 	    ctf_pwm, "I", "Fan duty cycle (0 to 255), writable in manual mode");
