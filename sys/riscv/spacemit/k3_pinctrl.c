@@ -47,6 +47,9 @@
 #define	K3_PULL_STRENGTH_STRONG	1
 #define	STRONG		(1U << 3)
 #define	SCHMITT		(1U << 8)
+#define	K1_SCHMITT	(3U << 8)
+#define	K1_DRIVE_SHIFT	10
+#define	K1_DRIVE	(7U << K1_DRIVE_SHIFT)
 #define	DRIVE		(15U << K3_DRIVE_SHIFT)
 #define	PULL_DOWN	(1U << 13)
 #define	PULL_UP		(1U << 14)
@@ -72,7 +75,15 @@ static const struct k3pin_domain k3pin_domains[] = {
 	{ 138, 144, 0x2c },
 };
 
+static const struct k3pin_domain k1pin_domains[] = {
+	{ 47, 52, 0x10 },
+	{ 75, 80, 0x0c },
+	{ 98, 103, 0x20 },
+	{ 104, 109, 0x1c },
+};
+
 struct k3pin_softc {
+	bool k1;
 	struct resource *res;
 	struct syscon *apbc;
 	struct mtx lock;
@@ -81,8 +92,27 @@ struct k3pin_softc {
 };
 
 static u_int
-k3pin_offset(u_int pin)
+k3pin_offset(struct k3pin_softc *sc, u_int pin)
 {
+
+	static const uint8_t qspi[] = { 93, 92, 91, 90, 95, 94 };
+
+	if (sc->k1) {
+		/* K1 uses separate MFPR ranges for GPIO, QSPI and MMC. */
+		if (pin <= 85)
+			pin += 1;
+		else if (pin <= 92)
+			pin += 37;
+		else if (pin <= 97)
+			pin += 24;
+		else if (pin <= 103)
+			pin = qspi[pin - 98];
+		else if (pin <= 110)
+			pin += 6;
+		else
+			pin += 20;
+		return (pin * K3_PAD_WORD_BYTES);
+	}
 
 	/* Two reserved words follow the last contiguous pad. */
 	return ((pin + (pin > K3_PAD_RESERVED_AFTER ?
@@ -97,7 +127,7 @@ k3pin_mmc1_is_jtag(device_t dev)
 
 	mtx_lock(&sc->lock);
 	for (pin = K3_MMC1_DAT3_PAD; pin <= K3_MMC1_DAT0_PAD; pin++) {
-		if ((bus_read_4(sc->res, k3pin_offset(pin)) & K3_MUX_MASK) ==
+		if ((bus_read_4(sc->res, k3pin_offset(sc, pin)) & K3_MUX_MASK) ==
 		    K3_MMC1_JTAG_MUX)
 			break;
 	}
@@ -106,13 +136,16 @@ k3pin_mmc1_is_jtag(device_t dev)
 }
 
 static u_int
-k3pin_domain(u_int pin)
+k3pin_domain(struct k3pin_softc *sc, u_int pin)
 {
+	const struct k3pin_domain *domains;
+	u_int count;
 
-	for (u_int i = 0; i < nitems(k3pin_domains); i++) {
-		if (pin >= k3pin_domains[i].first &&
-		    pin <= k3pin_domains[i].last)
-			return (k3pin_domains[i].offset);
+	domains = sc->k1 ? k1pin_domains : k3pin_domains;
+	count = sc->k1 ? nitems(k1pin_domains) : nitems(k3pin_domains);
+	for (u_int i = 0; i < count; i++) {
+		if (pin >= domains[i].first && pin <= domains[i].last)
+			return (domains[i].offset);
 	}
 	return (0);	/* Fixed 1.8 V pads. */
 }
@@ -143,7 +176,11 @@ k3pin_group(struct k3pin_softc *sc, phandle_t node)
 	static const uint8_t ma33[] = {
 		3, 5, 7, 9, 11, 13, 15, 17, 25, 27, 29, 31, 33, 35, 37, 38
 	};
+	static const uint8_t k1ma18[] = { 11, 21, 32, 42 };
+	static const uint8_t k1ma33[] = { 7, 10, 13, 16, 19, 23, 26, 29 };
+	static const uint8_t k1codes[] = { 0, 2, 4, 6, 1, 3, 5, 7 };
 	const uint8_t *ma;
+	u_int nma;
 	pcell_t *pins, mv, drive, strength;
 	uint32_t mask, val, v, domains;
 	u_int pin, reg, domain, code;
@@ -180,18 +217,25 @@ k3pin_group(struct k3pin_softc *sc, phandle_t node)
 			val |= STRONG;
 	}
 	if (schmitt || plain) {
-		mask |= SCHMITT;
+		mask |= sc->k1 ? K1_SCHMITT : SCHMITT;
 		if (schmitt)
 			val |= SCHMITT;
 	}
 	if (drive != 0) {
 		ma = mv == K3_VOLT_3V3 ? ma33 : ma18;
-		for (code = 0; code < nitems(ma18) && ma[code] < drive; code++)
+		nma = nitems(ma18);
+		if (sc->k1) {
+			ma = mv == K3_VOLT_3V3 ? k1ma33 : k1ma18;
+			nma = mv == K3_VOLT_3V3 ? nitems(k1ma33) :
+			    nitems(k1ma18);
+		}
+		for (code = 0; code < nma && ma[code] < drive; code++)
 			continue;
-		if (code == nitems(ma18))
+		if (code == nma)
 			return (ERANGE);
-		mask |= DRIVE;
-		val |= code << K3_DRIVE_SHIFT;
+		mask |= sc->k1 ? K1_DRIVE : DRIVE;
+		val |= sc->k1 ? k1codes[code] << K1_DRIVE_SHIFT :
+		    code << K3_DRIVE_SHIFT;
 	}
 
 	n = OF_getencprop_alloc_multi(node, "pinmux", sizeof(*pins),
@@ -202,8 +246,9 @@ k3pin_group(struct k3pin_softc *sc, phandle_t node)
 	domains = 0;
 	for (i = 0; i < n; i++) {
 		pin = pins[i] >> K3_PINMUX_PAD_SHIFT;
-		domain = k3pin_domain(pin);
-		if (pin > K3_LAST_PAD || (pins[i] & K3_PINMUX_FUNCTION_MASK) > K3_MUX_MASK ||
+		domain = k3pin_domain(sc, pin);
+		if (pin > (sc->k1 ? K3_GPIO_COUNT - 1 : K3_LAST_PAD) ||
+		    (pins[i] & K3_PINMUX_FUNCTION_MASK) > K3_MUX_MASK ||
 		    (domain != 0 && drive != 0 && mv == 0) ||
 		    (domain == 0 && mv == K3_VOLT_3V3))
 			goto out;
@@ -219,7 +264,7 @@ k3pin_group(struct k3pin_softc *sc, phandle_t node)
 	}
 	for (i = 0; i < n; i++) {
 		pin = pins[i] >> K3_PINMUX_PAD_SHIFT;
-		reg = k3pin_offset(pin);
+		reg = k3pin_offset(sc, pin);
 		v = bus_read_4(sc->res, reg);
 		bus_write_4(sc->res, reg, (v & ~mask) | val | (pins[i] & K3_MUX_MASK));
 	}
@@ -251,6 +296,19 @@ k3pin_configure(device_t dev, phandle_t xref)
 	return (0);
 }
 
+static u_int
+k3pin_gpio_mux(struct k3pin_softc *sc, u_int pin)
+{
+
+	if (sc->k1) {
+		if ((pin >= 70 && pin <= 73) || (pin >= 93 && pin <= 103))
+			return (1);
+		if (pin >= 104 && pin <= 109)
+			return (4);
+	}
+	return (K3_MUX_GPIO);
+}
+
 static int
 k3pin_is_gpio(device_t dev, device_t gpio, uint32_t pin, bool *is_gpio)
 {
@@ -258,8 +316,8 @@ k3pin_is_gpio(device_t dev, device_t gpio, uint32_t pin, bool *is_gpio)
 
 	if (pin >= K3_GPIO_COUNT)
 		return (EINVAL);
-	*is_gpio = (bus_read_4(sc->res, pin * K3_PAD_WORD_BYTES) &
-	    K3_MUX_MASK) == K3_MUX_GPIO;
+	*is_gpio = (bus_read_4(sc->res, k3pin_offset(sc, pin)) &
+	    K3_MUX_MASK) == k3pin_gpio_mux(sc, pin);
 	return (0);
 }
 
@@ -271,9 +329,10 @@ k3pin_get_flags(device_t dev, device_t gpio, uint32_t pin, uint32_t *flags)
 
 	if (pin >= K3_GPIO_COUNT)
 		return (EINVAL);
-	v = bus_read_4(sc->res, pin * K3_PAD_WORD_BYTES);
+	v = bus_read_4(sc->res, k3pin_offset(sc, pin));
 	*flags = 0;
-	if ((v & (K3_MUX_MASK | PULL_ENABLE)) == PULL_ENABLE) {
+	if ((v & K3_MUX_MASK) == k3pin_gpio_mux(sc, pin) &&
+	    (v & PULL_ENABLE) != 0) {
 		if (v & PULL_UP)
 			*flags |= GPIO_PIN_PULLUP;
 		if (v & PULL_DOWN)
@@ -304,14 +363,14 @@ k3pin_set_flags(device_t dev, device_t gpio, uint32_t pin, uint32_t flags)
 		return (EINVAL);
 	}
 	mtx_lock(&sc->lock);
-	v = bus_read_4(sc->res, pin * K3_PAD_WORD_BYTES);
-	/* Function zero selects GPIO on all four banks. */
-	if ((v & K3_MUX_MASK) != K3_MUX_GPIO) {
+	v = bus_read_4(sc->res, k3pin_offset(sc, pin));
+	if ((v & K3_MUX_MASK) != k3pin_gpio_mux(sc, pin)) {
 		mtx_unlock(&sc->lock);
 		return (EBUSY);
 	}
 	if ((v & PULL_MASK) != bias) {
-		bus_write_4(sc->res, pin * K3_PAD_WORD_BYTES, (v & ~PULL_MASK) | bias);
+		bus_write_4(sc->res, k3pin_offset(sc, pin),
+		    (v & ~PULL_MASK) | bias);
 		fence();
 	}
 	mtx_unlock(&sc->lock);
@@ -322,10 +381,14 @@ static int
 k3pin_probe(device_t dev)
 {
 
-	if (!ofw_bus_status_okay(dev) ||
-	    !ofw_bus_is_compatible(dev, "spacemit,k3-pinctrl"))
+	if (!ofw_bus_status_okay(dev))
 		return (ENXIO);
-	device_set_desc(dev, "SpacemiT K3 pin controller");
+	if (ofw_bus_is_compatible(dev, "spacemit,k1-pinctrl"))
+		device_set_desc(dev, "SpacemiT K1 pin controller");
+	else if (ofw_bus_is_compatible(dev, "spacemit,k3-pinctrl"))
+		device_set_desc(dev, "SpacemiT K3 pin controller");
+	else
+		return (ENXIO);
 	return (BUS_PROBE_DEFAULT);
 }
 
@@ -335,6 +398,7 @@ k3pin_attach(device_t dev)
 	struct k3pin_softc *sc = device_get_softc(dev);
 	int error;
 
+	sc->k1 = ofw_bus_is_compatible(dev, "spacemit,k1-pinctrl");
 	error = syscon_get_by_ofw_property(dev, 0, "spacemit,apbc", &sc->apbc);
 	if (error != 0)
 		return (error);
