@@ -5,6 +5,7 @@
 device	fdt
 device	sdhci_spacemit
 device	k1_ccu
+device	k1_emac
 device	k3_apmu
 device	k3_timer
 device	k3_pcie
