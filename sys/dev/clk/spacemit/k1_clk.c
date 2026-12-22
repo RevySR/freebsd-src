@@ -201,6 +201,26 @@ k1_clk_set_gate(struct clknode *clk, bool enable)
 	return (0);
 }
 
+static int
+k1_clk_recalc_freq(struct clknode *clk, uint64_t *freq)
+{
+	struct k1_clkdev_softc *sc;
+	struct k1_clk_def *def;
+	uint32_t val;
+
+	def = clknode_get_softc(clk);
+	if (def->div_nbits == 0)
+		return (0);
+
+	sc = device_get_softc(clknode_get_device(clk));
+	DEVICE_LOCK(clk);
+	val = READ4(sc, def->reg);
+	DEVICE_UNLOCK(clk);
+	val = (val >> def->div_shift) & ((1U << def->div_nbits) - 1);
+	*freq /= val + 1;
+	return (0);
+}
+
 static bool
 k1_clk_rounding_check(uint64_t curfreq, uint64_t req, int flags)
 {
@@ -311,12 +331,12 @@ k1_clk_set_freq(struct clknode *clk, uint64_t fparent, uint64_t *fout,
 	uint64_t best_match;
 	uint32_t val;
 	device_t dev;
-	int p_idx;
+	int error;
+	bool reparent;
 
 	dev = clknode_get_device(clk);
 	sc = device_get_softc(clknode_get_device(clk));
 	clk_sc = clknode_get_softc(clk);
-	p_idx = clknode_get_parent_idx(clk);
 
 	best_match = k1_clk_find_best_rate(clk, clk_sc, *fout, flags,
 	    &best_parent, &best_div);
@@ -330,10 +350,17 @@ k1_clk_set_freq(struct clknode *clk, uint64_t fparent, uint64_t *fout,
 	if ((flags & CLK_SET_DRYRUN) != 0)
 		return (0);
 
-	DEVICE_LOCK(clk);
-	if (clk_sc->mux_nbits != 0 && p_idx != best_parent) {
+	/* Changing the parent calls back into k1_clk_recalc_freq(). */
+	reparent = clk_sc->mux_nbits != 0 &&
+	    clknode_get_parent_idx(clk) != best_parent;
+	if (reparent) {
+		error = clknode_set_parent_by_idx(clk, best_parent);
+		if (error != 0)
+			return (error);
+	}
 
-		clknode_set_parent_by_idx(clk, best_parent);
+	DEVICE_LOCK(clk);
+	if (reparent) {
 		mux_mask = (1 << clk_sc->mux_nbits) - 1;
 		mux_mask <<= clk_sc->mux_shift;
 		val = READ4(sc, clk_sc->reg);
@@ -400,6 +427,7 @@ k1_clk_init(struct clknode *clk, device_t dev)
 
 static clknode_method_t k1_clknode_methods[] = {
 	CLKNODEMETHOD(clknode_init,		k1_clk_init),
+	CLKNODEMETHOD(clknode_recalc_freq,	k1_clk_recalc_freq),
 	CLKNODEMETHOD(clknode_set_gate,		k1_clk_set_gate),
 	CLKNODEMETHOD(clknode_set_freq,		k1_clk_set_freq),
 	CLKNODEMETHOD_END
