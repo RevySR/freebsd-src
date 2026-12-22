@@ -4,6 +4,8 @@
  * Copyright (c) 2026 Han Gao <gaohan@iscas.ac.cn>
  */
 
+#include "opt_xdma.h"
+
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/bus.h>
@@ -23,6 +25,9 @@
 #include <dev/ofw/ofw_bus_subr.h>
 #include <dev/spibus/spi.h>
 #include <dev/spibus/spibusvar.h>
+#ifdef DEV_XDMA
+#include <dev/xdma/xdma.h>
+#endif
 
 #include "spibus_if.h"
 
@@ -31,10 +36,13 @@
 #define	 TOP_DSS(bits)		(((bits) - 1) << 5)
 #define	 TOP_SPO		(1U << 10)
 #define	 TOP_SPH		(1U << 11)
+#define	 TOP_TRAIL		(1U << 13)
 #define	 TOP_HOLD_FRAME_LOW	(1U << 14)
 #define	SSP_FIFO_CTRL		0x04
 #define	 FIFO_TX_THRESHOLD(n)	((n) - 1)
 #define	 FIFO_RX_THRESHOLD(n)	(((n) - 1) << 5)
+#define	 FIFO_TX_DMA		(1U << 10)
+#define	 FIFO_RX_DMA		(1U << 11)
 #define	SSP_INT_EN		0x08
 #define	 INT_TIMEOUT		(1U << 1)
 #define	 INT_RX			(1U << 2)
@@ -59,6 +67,18 @@
 #define	SSP_THRESHOLD		(SSP_FIFO_DEPTH / 2)
 #define	SSP_RX_IDLE_WORDS	3
 
+#ifdef DEV_XDMA
+/* Split one contiguous DMA page between the two directions. */
+#define	SSP_DMA_MAX		(PAGE_SIZE / 2)
+
+struct k3spi_channel {
+	struct k3spi_softc *sc;
+	xdma_controller_t *dma;
+	xdma_channel_t	*chan;
+	bool		done;
+};
+#endif
+
 struct k3spi_pio {
 	const uint8_t	*tx;
 	uint8_t		*rx;
@@ -79,6 +99,19 @@ struct k3spi_softc {
 	struct sx	lock;		/* Serialize complete SPI commands. */
 	struct mtx	mtx;		/* Protect the current FIFO transfer. */
 	struct k3spi_pio *pio;
+#ifdef DEV_XDMA
+	struct k3spi_channel rx;
+	struct k3spi_channel tx;
+	bus_dma_tag_t	tag;
+	bus_dmamap_t	map;
+	bus_addr_t	addr;
+	uint8_t		*buf;
+	uint32_t	dma_len;
+	int		dma_error;
+	bool		loaded;
+	bool		dma_failed;
+	bool		dma_busy;
+#endif
 	uint64_t	rate;
 	uint64_t	bus_rate;
 	uint32_t	request;
@@ -174,6 +207,220 @@ k3spi_drain(struct resource *res)
 	return (0);
 }
 
+#ifdef DEV_XDMA
+static int
+k3spi_dma_done(void *arg, xdma_transfer_status_t *status)
+{
+	struct k3spi_channel *ch = arg;
+	struct k3spi_softc *sc = ch->sc;
+
+	mtx_lock(&sc->mtx);
+	ch->done = true;
+	if (status->error != 0 || status->transferred != sc->dma_len)
+		sc->dma_error = EIO;
+	if (sc->dma_error != 0 || (sc->rx.done && sc->tx.done))
+		wakeup(sc);
+	mtx_unlock(&sc->mtx);
+	return (0);
+}
+
+static int
+k3spi_dma_channel(device_t dev, struct k3spi_channel *ch, const char *name)
+{
+
+	ch->sc = device_get_softc(dev);
+	ch->dma = xdma_ofw_get(dev, name);
+	if (ch->dma == NULL)
+		return (ENXIO);
+	ch->chan = xdma_channel_alloc(ch->dma, 0);
+	if (ch->chan == NULL)
+		return (ENXIO);
+	return (xdma_setup_intr(ch->chan, 0, k3spi_dma_done, ch, NULL));
+}
+
+static void
+k3spi_dma_map(void *arg, bus_dma_segment_t *segs, int nseg, int error)
+{
+	struct k3spi_softc *sc = arg;
+
+	if (error == 0 && nseg == 1) {
+		sc->addr = segs[0].ds_addr;
+		sc->loaded = true;
+	}
+}
+
+static int
+k3spi_dma_drop(struct k3spi_channel *ch)
+{
+
+	if (ch->chan != NULL) {
+		if (xdma_channel_free(ch->chan) != 0)
+			return (EBUSY);
+		ch->chan = NULL;
+	}
+	if (ch->dma != NULL) {
+		xdma_put(ch->dma);
+		ch->dma = NULL;
+	}
+	return (0);
+}
+
+static int
+k3spi_dma_free(struct k3spi_softc *sc)
+{
+	int rxerr, txerr;
+
+	/* Keep the mapping until neither channel can access the page. */
+	if (sc->dma_busy) {
+		rxerr = xdma_control(sc->rx.chan, XDMA_CMD_TERMINATE);
+		txerr = xdma_control(sc->tx.chan, XDMA_CMD_TERMINATE);
+		if (rxerr != 0 || txerr != 0)
+			return (EBUSY);
+		bus_dmamap_sync(sc->tag, sc->map,
+		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
+		sc->dma_busy = false;
+	}
+	if (k3spi_dma_drop(&sc->rx) != 0 || k3spi_dma_drop(&sc->tx) != 0)
+		return (EBUSY);
+	if (sc->loaded) {
+		bus_dmamap_unload(sc->tag, sc->map);
+		sc->loaded = false;
+	}
+	if (sc->buf != NULL) {
+		bus_dmamem_free(sc->tag, sc->buf, sc->map);
+		sc->buf = NULL;
+	}
+	if (sc->tag != NULL) {
+		bus_dma_tag_destroy(sc->tag);
+		sc->tag = NULL;
+	}
+	return (0);
+}
+
+static void
+k3spi_dma_init(device_t dev)
+{
+	struct k3spi_softc *sc = device_get_softc(dev);
+	int error;
+
+	if (sc->cookie == NULL || !OF_hasprop(ofw_bus_get_node(dev), "dmas"))
+		return;
+	if (k3spi_dma_channel(dev, &sc->rx, "rx") != 0 ||
+	    k3spi_dma_channel(dev, &sc->tx, "tx") != 0 ||
+	    sc->rx.dma->dma_dev != sc->tx.dma->dma_dev)
+		goto fail;
+
+	error = bus_dma_tag_create(bus_get_dma_tag(sc->rx.dma->dma_dev),
+	    PAGE_SIZE, 0, BUS_SPACE_MAXADDR, BUS_SPACE_MAXADDR, NULL, NULL,
+	    PAGE_SIZE, 1, PAGE_SIZE, 0, NULL, NULL, &sc->tag);
+	if (error != 0)
+		goto fail;
+	error = bus_dmamem_alloc(sc->tag, (void **)&sc->buf,
+	    BUS_DMA_WAITOK | BUS_DMA_ZERO, &sc->map);
+	if (error != 0)
+		goto fail;
+	error = bus_dmamap_load(sc->tag, sc->map, sc->buf, PAGE_SIZE,
+	    k3spi_dma_map, sc, BUS_DMA_NOWAIT);
+	if (error == 0 && sc->loaded)
+		return;
+fail:
+	k3spi_dma_free(sc);
+	device_printf(dev, "DMA unavailable, using programmed I/O\n");
+}
+
+static int
+k3spi_dma_request(struct k3spi_softc *sc, struct k3spi_channel *ch)
+{
+	struct xdma_request req;
+	bus_addr_t fifo;
+	bool tx;
+
+	fifo = rman_get_start(sc->res) + SSP_DATAR;
+	tx = ch == &sc->tx;
+	req = (struct xdma_request) {
+		.operation = XDMA_FIFO,
+		.req_type = XR_TYPE_PHYS,
+		.direction = tx ? XDMA_MEM_TO_DEV : XDMA_DEV_TO_MEM,
+		.src_addr = tx ? sc->addr : fifo,
+		.dst_addr = tx ? fifo : sc->addr + SSP_DMA_MAX,
+		.src_width = sizeof(uint8_t),
+		.dst_width = sizeof(uint8_t),
+		.burst_bytes = SSP_THRESHOLD,
+		.block_num = 1,
+		.block_len = sc->dma_len,
+	};
+	return (xdma_request(ch->chan, &req));
+}
+
+static int
+k3spi_dma_io(struct k3spi_softc *sc, const uint8_t *tx, uint32_t ntx,
+    uint8_t *rx, uint32_t nrx, sbintime_t limit)
+{
+	struct resource *res = sc->res;
+	sbintime_t timeout;
+	uint32_t fifo, top;
+	int error;
+
+	sc->dma_len = MAX(ntx, nrx);
+	if (tx == NULL)
+		ntx = 0;
+	if (ntx != 0)
+		memcpy(sc->buf, tx, ntx);
+	memset(sc->buf + ntx, 0, sc->dma_len - ntx);
+	bus_dmamap_sync(sc->tag, sc->map,
+	    BUS_DMASYNC_PREREAD | BUS_DMASYNC_PREWRITE);
+	sc->dma_busy = true;
+	sc->rx.done = sc->tx.done = false;
+	sc->dma_error = 0;
+
+	/* Arm both channels before the SSP can issue the first TX request. */
+	if (k3spi_dma_request(sc, &sc->rx) != 0 ||
+	    k3spi_dma_request(sc, &sc->tx) != 0 ||
+	    xdma_control(sc->rx.chan, XDMA_CMD_BEGIN) != 0 ||
+	    xdma_control(sc->tx.chan, XDMA_CMD_BEGIN) != 0) {
+		sc->dma_failed = true;
+		if (k3spi_dma_free(sc) != 0)
+			return (EIO);
+		return (EAGAIN);
+	}
+
+	top = bus_read_4(res, SSP_TOP_CTRL);
+	fifo = bus_read_4(res, SSP_FIFO_CTRL);
+	bus_write_4(res, SSP_TOP_CTRL, top | TOP_TRAIL);
+	bus_write_4(res, SSP_FIFO_CTRL, fifo | FIFO_RX_DMA | FIFO_TX_DMA);
+
+	timeout = limit +
+	    howmany(sc->dma_len * CHAR_BIT * SBT_1S, sc->rate);
+	mtx_lock(&sc->mtx);
+	while (sc->dma_error == 0 && (!sc->rx.done || !sc->tx.done)) {
+		if (msleep_sbt(sc, &sc->mtx, 0, "k3spidma", timeout,
+		    0, 0) != 0 && sc->dma_error == 0 &&
+		    (!sc->rx.done || !sc->tx.done))
+			sc->dma_error = ETIMEDOUT;
+	}
+	error = sc->dma_error;
+	mtx_unlock(&sc->mtx);
+
+	bus_write_4(res, SSP_FIFO_CTRL, fifo);
+	bus_write_4(res, SSP_TOP_CTRL, top);
+	if ((bus_read_4(res, SSP_STATUS) & STATUS_ERROR) != 0)
+		error = EIO;
+	if (error != 0) {
+		/* Some bytes may have reached the device.  Never replay them. */
+		sc->dma_failed = true;
+		k3spi_dma_free(sc);
+		return (error);
+	}
+
+	bus_dmamap_sync(sc->tag, sc->map,
+	    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
+	sc->dma_busy = false;
+	if (rx != NULL && nrx != 0)
+		memcpy(rx, sc->buf + SSP_DMA_MAX, nrx);
+	return (0);
+}
+#endif
+
 static int
 k3spi_service(struct k3spi_softc *sc, struct k3spi_pio *x)
 {
@@ -252,6 +499,17 @@ k3spi_io(struct k3spi_softc *sc, const uint8_t *tx, uint32_t ntx, uint8_t *rx,
 		return (0);
 	/* Bound stalls independently of the length of the transfer. */
 	limit *= SSP_FIFO_DEPTH;
+#ifdef DEV_XDMA
+	if (!poll && sc->loaded && !sc->dma_failed &&
+	    MAX(ntx, nrx) >= SSP_THRESHOLD &&
+	    MAX(ntx, nrx) <= SSP_DMA_MAX) {
+		int error;
+
+		error = k3spi_dma_io(sc, tx, ntx, rx, nrx, limit);
+		if (error != EAGAIN)
+			return (error);
+	}
+#endif
 	if (poll) {
 		deadline = sbinuptime() + limit;
 		do {
@@ -303,6 +561,17 @@ k3spi_transfer(device_t dev, device_t child, struct spi_command *cmd)
 			return (EBUSY);
 	} else
 		sx_xlock(&sc->lock);
+#ifdef DEV_XDMA
+	/* A late callback from a failed transfer must not reach a new one. */
+	if (sc->dma_failed && !nosleep && k3spi_dma_free(sc) == 0) {
+		sc->dma_failed = false;
+		k3spi_dma_init(dev);
+	}
+	if (sc->dma_busy) {
+		sx_xunlock(&sc->lock);
+		return (EBUSY);
+	}
+#endif
 	error = k3spi_speed(sc, hz, nosleep);
 	if (error != 0)
 		goto out;
@@ -441,6 +710,9 @@ k3spi_attach(device_t dev)
 		error = ENXIO;
 		goto fail;
 	}
+#ifdef DEV_XDMA
+	k3spi_dma_init(dev);
+#endif
 	bus_attach_children(dev);
 	return (0);
 fail:
@@ -459,6 +731,11 @@ k3spi_detach(device_t dev)
 	error = device_delete_children(dev);
 	if (error != 0)
 		return (error);
+#ifdef DEV_XDMA
+	error = k3spi_dma_free(device_get_softc(dev));
+	if (error != 0)
+		return (error);
+#endif
 	k3spi_release(dev);
 	return (0);
 }
