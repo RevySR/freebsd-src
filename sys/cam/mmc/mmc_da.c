@@ -73,6 +73,7 @@
 #include <cam/cam_debug.h>
 
 #include <cam/mmc/mmc_all.h>
+#include <dev/mmc/mmc_ext_csd.h>
 
 /* SDT Probes */
 SDT_PROBE_DEFINE3(cam, , sdda, error, "union ccb *", "uint32_t", "uint32_t");
@@ -100,6 +101,7 @@ typedef enum {
 #define	SDDA_LABEL_ENH		"enh"
 
 #define	SDDA_PART_NAMELEN	(16 + 1)
+#define	SDDA_PART_SWITCH_MIN_MS	300
 
 struct sdda_softc;
 
@@ -137,8 +139,7 @@ struct sdda_softc {
 	/* Determined from CSD + is highspeed card*/
 	uint32_t card_f_max;
 
-	/* Generic switch timeout */
-	uint32_t cmd6_time;
+	uint32_t cmd6_time;	/* Generic switch timeout [ms] */
 	uint32_t timings;	/* Mask of bus timings supported */
 	uint32_t vccq_120;	/* Mask of bus timings at VCCQ of 1.2 V */
 	uint32_t vccq_180;	/* Mask of bus timings at VCCQ of 1.8 V */
@@ -146,7 +147,7 @@ struct sdda_softc {
 	struct sdda_part *part[MMC_PART_MAX];
 	uint8_t part_curr;	/* Partition currently switched to */
 	uint8_t part_requested; /* What partition we're currently switching to */
-	uint32_t part_time;	/* Partition switch timeout [us] */
+	uint32_t part_time;	/* Partition switch timeout [ms] */
 	off_t enh_base;		/* Enhanced user data area slice base ... */
 	off_t enh_size;		/* ... and size [bytes] */
 	int log_count;
@@ -205,7 +206,6 @@ static inline bool sdda_get_read_only(struct cam_periph *periph, union ccb *star
 
 static uint32_t mmc_get_spec_vers(struct cam_periph *periph);
 static uint64_t mmc_get_media_size(struct cam_periph *periph);
-static uint32_t mmc_get_cmd6_timeout(struct cam_periph *periph);
 static bool sdda_add_part(struct cam_periph *periph, u_int type,
     const char *name, u_int cnt, off_t media_size, bool ro);
 
@@ -985,16 +985,6 @@ mmc_get_media_size(struct cam_periph *periph)
 	return (softc->mediasize);
 }
 
-static uint32_t
-mmc_get_cmd6_timeout(struct cam_periph *periph)
-{
-	struct sdda_softc *softc = (struct sdda_softc *)periph->softc;
-
-	if (mmc_get_spec_vers(periph) >= 6)
-		return (softc->raw_ext_csd[EXT_CSD_GEN_CMD6_TIME] * 10);
-	return (500 * 1000);
-}
-
 static int
 mmc_sd_switch(struct cam_periph *periph, union ccb *ccb,
 	      uint8_t mode, uint8_t grp, uint8_t value,
@@ -1311,7 +1301,7 @@ sdda_start_init(void *context, union ccb *start_ccb)
 
 	softc->sector_count = softc->csd.capacity / MMC_SECTOR_SIZE;
 	softc->mediasize = softc->csd.capacity;
-	softc->cmd6_time = mmc_get_cmd6_timeout(periph);
+	softc->cmd6_time = mmc_ext_csd_cmd6_ms(softc->raw_ext_csd);
 
 	/* MMC >= 4.x have EXT_CSD that has its own opinion about capacity */
 	if (mmc_get_spec_vers(periph) >= 4) {
@@ -1773,8 +1763,8 @@ sdda_process_mmc_partitions(struct cam_periph *periph, union ccb *ccb)
 	 * Determine partition switch timeout (provided in units of 10 ms)
 	 * and ensure it's at least 300 ms as some eMMC chips lie.
 	 */
-	sc->part_time = max(ext_csd[EXT_CSD_PART_SWITCH_TO] * 10 * 1000,
-	    300 * 1000);
+	sc->part_time = max(ext_csd[EXT_CSD_PART_SWITCH_TO] *
+	    EXT_CSD_SWITCH_UNIT_MS, SDDA_PART_SWITCH_MIN_MS);
 
 	/* Add boot partitions, which are of a fixed multiple of 128 KB. */
 	size = ext_csd[EXT_CSD_BOOT_SIZE_MULT] * MMC_BOOT_RPMB_BLOCK_SIZE;
