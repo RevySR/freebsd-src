@@ -29,6 +29,7 @@
 #define	CONFIG		0x03
 #define	 CONFIG_STANDBY	(1U << 6)
 #define	 CONFIG_TACH	(1U << 2)
+#define	 CONFIG_CRIT_RW	(1U << 1)
 #define	LOCAL_MAX_HI	0x05
 #define	LOCAL_MAX_LO	0x06
 #define	REMOTE_MAX_HI	0x07
@@ -37,6 +38,9 @@
 #define	REMOTE_MIN_LO	0x14
 #define	REMOTE_OFF_HI	0x11
 #define	REMOTE_OFF_LO	0x12
+#define	REMOTE_CRIT	0x19
+#define	CRIT_HYST	0x21
+#define	 HYST_MASK	0x7f
 #define	ENHANCED	0x45
 #define	 LUT_HIGH_RES	(1U << 5)
 #define	 PWM_HIGH_RES	(1U << 4)
@@ -610,6 +614,63 @@ out:
 }
 
 static int
+ctf_critical(SYSCTL_HANDLER_ARGS)
+{
+	device_t dev = arg1;
+	struct ctf_softc *sc = device_get_softc(dev);
+	uint8_t config, enhanced, raw;
+	int64_t mc;
+	int critical, error, value;
+	bool unsigned_format;
+
+	sx_xlock(&sc->lock);
+	error = ctf_read_byte(dev, ENHANCED, &enhanced);
+	if (error == 0)
+		error = ctf_read_byte(dev, REMOTE_CRIT, &raw);
+	if (error != 0)
+		goto out;
+	unsigned_format = (enhanced & UNSIGNED_HIGH) != 0;
+	critical = unsigned_format ? raw : (int8_t)raw;
+	value = CTF_ZERO_MK + critical * 1000;
+	if (arg2 == CRIT_HYST) {
+		error = ctf_read_byte(dev, CRIT_HYST, &raw);
+		if (error != 0)
+			goto out;
+		value -= (raw & HYST_MASK) * 1000;
+	}
+	error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		goto out;
+	mc = (int64_t)value - CTF_ZERO_MK;
+	value = (mc + (mc < 0 ? -500 : 500)) / 1000;
+	if (arg2 == CRIT_HYST) {
+		/* The device stores the difference from the critical limit. */
+		value = critical - value;
+		if (value < 0 || value > HYST_MASK) {
+			error = ERANGE;
+			goto out;
+		}
+	} else {
+		if (value < (unsigned_format ? 0 : INT8_MIN) ||
+		    value > (unsigned_format ? UINT8_MAX : INT8_MAX)) {
+			error = ERANGE;
+			goto out;
+		}
+		error = ctf_read_byte(dev, CONFIG, &config);
+		if (error != 0)
+			goto out;
+		if ((config & CONFIG_CRIT_RW) == 0) {
+			error = EPERM;
+			goto out;
+		}
+	}
+	error = ctf_write_byte(dev, arg2, value);
+out:
+	sx_xunlock(&sc->lock);
+	return (error);
+}
+
+static int
 ctf_probe(device_t dev)
 {
 
@@ -671,6 +732,17 @@ ctf_attach(device_t dev)
 	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "remote_offset",
 	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, dev, REMOTE_OFF_HI,
 	    ctf_limit, "I", "Remote diode offset in millidegrees Celsius");
+	if ((config & CONFIG_CRIT_RW) != 0)
+		SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "remote_crit",
+		    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, dev, REMOTE_CRIT,
+		    ctf_critical, "IK3", "Remote critical limit");
+	else
+		SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "remote_crit",
+		    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, dev, REMOTE_CRIT,
+		    ctf_critical, "IK3", "Remote critical limit");
+	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "remote_crit_hyst",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, dev, CRIT_HYST,
+	    ctf_critical, "IK3", "Remote critical alarm release temperature");
 	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "pwm",
 	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, dev, PWM_VALUE,
 	    ctf_pwm, "I", "Fan duty cycle (0 to 255), writable in manual mode");
