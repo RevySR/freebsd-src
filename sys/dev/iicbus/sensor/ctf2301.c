@@ -29,14 +29,45 @@
 #define	CONFIG		0x03
 #define	 CONFIG_STANDBY	(1U << 6)
 #define	 CONFIG_TACH	(1U << 2)
+#define	ENHANCED	0x45
+#define	 LUT_HIGH_RES	(1U << 5)
+#define	 PWM_HIGH_RES	(1U << 4)
 #define	TACH_LO		0x46
 #define	TACH_HI		0x47
 #define	TACH_LIMIT_LO	0x48
 #define	TACH_LIMIT_HI	0x49
+#define	FAN_CONFIG	0x4a
+#define	 PWM_MANUAL	(1U << 5)
+#define	 PWM_SLOW	(1U << 3)
+#define	PWM_VALUE	0x4c
+#define	PWM_FREQ	0x4d
+#define	 PWM_DIV_MASK	0x1f
+#define	LUT_OFFSET	0x4e
+#define	 LUT_OFFSET_MASK	0x3f
+#define	LUT_HYST	0x4f
+#define	 LUT_HYST_MASK	0x1f
+#define	LUT_POINTS	12
+#define	LUT_TEMP(i)	(0x50 + 2 * (i))
+#define	LUT_PWM(i)	(0x51 + 2 * (i))
+
+#define	PWM_MODE_MANUAL	1
+#define	PWM_MODE_AUTO	2
+#define	CTF_ZERO_MK	273150	/* Zero degrees Celsius in millikelvin. */
 
 /* A two-pulse fan is measured over one revolution at 90 kHz. */
 #define	TACH_PER_MIN	(90000 * 60)
 #define	TACH_MASK	0xfffc	/* Bits 1:0 select the edges to count. */
+
+/* PWM period is twice the divisor in cycles of the selected clock. */
+#define	PWM_FAST_HZ	360000
+#define	PWM_SLOW_HZ	1400
+#define	PWM_HIGH_RES_HZ	22500
+
+struct ctf_pwm {
+	uint8_t config;
+	uint8_t enhanced;
+	uint8_t divisor;
+};
 
 struct ctf_softc {
 	struct sx lock;
@@ -132,6 +163,339 @@ ctf_fan(SYSCTL_HANDLER_ARGS)
 }
 
 static int
+ctf_pwm_config(device_t dev, struct ctf_pwm *pwm)
+{
+	int error;
+
+	error = ctf_read_byte(dev, FAN_CONFIG, &pwm->config);
+	if (error == 0)
+		error = ctf_read_byte(dev, ENHANCED, &pwm->enhanced);
+	if (error == 0)
+		error = ctf_read_byte(dev, PWM_FREQ, &pwm->divisor);
+	return (error);
+}
+
+static int
+ctf_pwm_period(const struct ctf_pwm *pwm)
+{
+	int div;
+
+	div = pwm->divisor & PWM_DIV_MASK;
+	return (2 * MAX(div, 1));
+}
+
+static int
+ctf_pwm_clock(const struct ctf_pwm *pwm)
+{
+
+	return ((pwm->config & PWM_SLOW) != 0 ? PWM_SLOW_HZ : PWM_FAST_HZ);
+}
+
+static int
+ctf_pwm_frequency(const struct ctf_pwm *pwm)
+{
+
+	return (ctf_pwm_clock(pwm) / ctf_pwm_period(pwm));
+}
+
+static int
+ctf_pwm_scale(const struct ctf_pwm *pwm)
+{
+
+	if ((pwm->enhanced & PWM_HIGH_RES) != 0 &&
+	    ctf_pwm_frequency(pwm) == PWM_HIGH_RES_HZ)
+		return (UINT8_MAX);
+	return (ctf_pwm_period(pwm));
+}
+
+static struct ctf_pwm
+ctf_pwm_select(const struct ctf_pwm *old, int hz)
+{
+	static const uint8_t clocks[] = { 0, PWM_SLOW };
+	struct ctf_pwm next, candidate;
+	int64_t best, diff;
+	int div, i, period;
+
+	best = INT64_MAX;
+	candidate = next = *old;
+	for (i = 0; i < nitems(clocks); i++) {
+		candidate.config = (old->config & ~PWM_SLOW) | clocks[i];
+		for (div = 1; div <= PWM_DIV_MASK; div++) {
+			candidate.divisor = div;
+			/* Compare errors before rounding to whole hertz. */
+			period = ctf_pwm_period(&candidate);
+			diff = (int64_t)hz * period - ctf_pwm_clock(&candidate);
+			if (diff < 0)
+				diff = -diff;
+			if (best == INT64_MAX ||
+			    diff * ctf_pwm_period(&next) < best * period) {
+				best = diff;
+				next = candidate;
+			}
+		}
+	}
+	if (ctf_pwm_frequency(&next) == PWM_HIGH_RES_HZ)
+		next.enhanced |= PWM_HIGH_RES;
+	else
+		next.enhanced &= ~PWM_HIGH_RES;
+	return (next);
+}
+
+static int
+ctf_pwm_set_frequency(device_t dev, const struct ctf_pwm *old, int hz)
+{
+	struct change {
+		uint8_t reg;
+		uint8_t old;
+		uint8_t value;
+	};
+	/* Clock, divisor, resolution, current duty and the twelve LUT duties. */
+	struct change changes[4 + LUT_POINTS];
+	struct ctf_pwm next;
+	int error, i, n, scale, newscale;
+	uint8_t raw, reg;
+
+	if (hz <= 0)
+		return (EINVAL);
+	if ((old->config & PWM_MANUAL) == 0)
+		return (EPERM);
+	next = ctf_pwm_select(old, hz);
+
+	n = 0;
+	changes[n++] = (struct change){ PWM_FREQ, old->divisor, next.divisor };
+	changes[n++] = (struct change){ FAN_CONFIG, old->config, next.config };
+	changes[n++] = (struct change){ ENHANCED, old->enhanced, next.enhanced };
+
+	/* Duty counts depend on the period, including the stored curve. */
+	scale = ctf_pwm_scale(old);
+	newscale = ctf_pwm_scale(&next);
+	if (newscale != scale) {
+		for (i = 0; i <= LUT_POINTS; i++) {
+			reg = i == 0 ? PWM_VALUE : LUT_PWM(i - 1);
+			error = ctf_read_byte(dev, reg, &raw);
+			if (error != 0)
+				return (error);
+			changes[n++] = (struct change){ reg, raw,
+			    (MIN(raw, scale) * newscale + scale / 2) / scale };
+		}
+	}
+
+	for (i = 0; i < n; i++) {
+		if (changes[i].value == changes[i].old)
+			continue;
+		error = ctf_write_byte(dev, changes[i].reg, changes[i].value);
+		if (error != 0)
+			goto restore;
+	}
+	return (0);
+
+restore:
+	while (--i >= 0) {
+		if (changes[i].value != changes[i].old &&
+		    ctf_write_byte(dev, changes[i].reg, changes[i].old) != 0)
+			device_printf(dev, "Cannot restore register %#x\n",
+			    changes[i].reg);
+	}
+	return (error);
+}
+
+static int
+ctf_pwm(SYSCTL_HANDLER_ARGS)
+{
+	device_t dev = arg1;
+	struct ctf_softc *sc = device_get_softc(dev);
+	struct ctf_pwm pwm;
+	uint8_t raw;
+	int error, scale, value;
+
+	sx_xlock(&sc->lock);
+	error = ctf_pwm_config(dev, &pwm);
+	if (error != 0)
+		goto out;
+	if (arg2 == PWM_FREQ) {
+		value = ctf_pwm_frequency(&pwm);
+		error = sysctl_handle_int(oidp, &value, 0, req);
+		if (error == 0 && req->newptr != NULL)
+			error = ctf_pwm_set_frequency(dev, &pwm, value);
+		goto out;
+	}
+	error = ctf_read_byte(dev, arg2, &raw);
+	if (error != 0)
+		goto out;
+	scale = ctf_pwm_scale(&pwm);
+	value = (MIN(raw, scale) * UINT8_MAX + scale / 2) / scale;
+	error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		goto out;
+	if ((pwm.config & PWM_MANUAL) == 0)
+		error = EPERM;
+	else if (value < 0 || value > UINT8_MAX)
+		error = EINVAL;
+	else {
+		raw = (value * scale + UINT8_MAX / 2) / UINT8_MAX;
+		error = ctf_write_byte(dev, arg2, raw);
+	}
+out:
+	sx_xunlock(&sc->lock);
+	return (error);
+}
+
+static int
+ctf_check_curve(device_t dev)
+{
+	uint8_t last_pwm, last_temp, pwm, temp;
+	int error, i;
+
+	last_temp = last_pwm = 0;
+	for (i = 0; i < LUT_POINTS; i++) {
+		error = ctf_read_byte(dev, LUT_TEMP(i), &temp);
+		if (error == 0)
+			error = ctf_read_byte(dev, LUT_PWM(i), &pwm);
+		if (error != 0)
+			return (error);
+		if (temp < last_temp || pwm < last_pwm)
+			return (EINVAL);
+		last_temp = temp;
+		last_pwm = pwm;
+	}
+	return (0);
+}
+
+static int
+ctf_pwm_mode(SYSCTL_HANDLER_ARGS)
+{
+	device_t dev = arg1;
+	struct ctf_softc *sc = device_get_softc(dev);
+	uint8_t config;
+	int error, mode;
+
+	sx_xlock(&sc->lock);
+	error = ctf_read_byte(dev, FAN_CONFIG, &config);
+	if (error != 0)
+		goto out;
+	mode = (config & PWM_MANUAL) != 0 ? PWM_MODE_MANUAL : PWM_MODE_AUTO;
+	error = sysctl_handle_int(oidp, &mode, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		goto out;
+	switch (mode) {
+	case PWM_MODE_AUTO:
+		error = ctf_check_curve(dev);
+		if (error != 0)
+			goto out;
+		config &= ~PWM_MANUAL;
+		break;
+	case PWM_MODE_MANUAL:
+		config |= PWM_MANUAL;
+		break;
+	default:
+		error = EINVAL;
+		goto out;
+	}
+	error = ctf_write_byte(dev, FAN_CONFIG, config);
+out:
+	sx_xunlock(&sc->lock);
+	return (error);
+}
+
+static int
+ctf_curve_temp(SYSCTL_HANDLER_ARGS)
+{
+	device_t dev = arg1;
+	struct ctf_softc *sc = device_get_softc(dev);
+	uint8_t config, enhanced, offset, raw;
+	int base, error, step, temp;
+
+	sx_xlock(&sc->lock);
+	error = ctf_read_byte(dev, ENHANCED, &enhanced);
+	if (error == 0)
+		error = ctf_read_byte(dev, LUT_OFFSET, &offset);
+	if (error == 0)
+		error = ctf_read_byte(dev, arg2, &raw);
+	if (error != 0)
+		goto out;
+	base = CTF_ZERO_MK + (offset & LUT_OFFSET_MASK) * 1000;
+	step = (enhanced & LUT_HIGH_RES) != 0 ? 500 : 1000;
+	temp = base + raw * step;
+	error = sysctl_handle_int(oidp, &temp, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		goto out;
+	if (temp < base) {
+		error = ERANGE;
+		goto out;
+	}
+	temp = (temp - base + step / 2) / step;
+	if (temp > ((enhanced & LUT_HIGH_RES) != 0 ? UINT8_MAX : INT8_MAX)) {
+		error = ERANGE;
+		goto out;
+	}
+	error = ctf_read_byte(dev, FAN_CONFIG, &config);
+	if (error == 0) {
+		if ((config & PWM_MANUAL) == 0)
+			error = EPERM;
+		else
+			error = ctf_write_byte(dev, arg2, temp);
+	}
+out:
+	sx_xunlock(&sc->lock);
+	return (error);
+}
+
+static int
+ctf_curve_hyst(SYSCTL_HANDLER_ARGS)
+{
+	device_t dev = arg1;
+	struct ctf_softc *sc = device_get_softc(dev);
+	uint8_t raw;
+	int error, value;
+
+	sx_xlock(&sc->lock);
+	error = ctf_read_byte(dev, LUT_HYST, &raw);
+	if (error != 0)
+		goto out;
+	value = raw & LUT_HYST_MASK;
+	error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		goto out;
+	if (value < 0 || value > LUT_HYST_MASK)
+		error = ERANGE;
+	else
+		error = ctf_write_byte(dev, LUT_HYST, value);
+out:
+	sx_xunlock(&sc->lock);
+	return (error);
+}
+
+static void
+ctf_add_curve(device_t dev, struct sysctl_ctx_list *ctx,
+    struct sysctl_oid_list *tree)
+{
+	struct sysctl_oid *curve, *point;
+	char name[16];
+	int i;
+
+	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "pwm_mode",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, dev, 0,
+	    ctf_pwm_mode, "I", "Fan control (1 manual, 2 automatic)");
+	curve = SYSCTL_ADD_NODE(ctx, tree, OID_AUTO, "curve",
+	    CTLFLAG_RD | CTLFLAG_MPSAFE | CTLFLAG_SKIP, NULL,
+	    "Automatic fan control");
+	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(curve), OID_AUTO, "hysteresis",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, dev, 0,
+	    ctf_curve_hyst, "I", "Hysteresis in degrees Celsius for all points");
+	for (i = 0; i < LUT_POINTS; i++) {
+		snprintf(name, sizeof(name), "point%d", i + 1);
+		point = SYSCTL_ADD_NODE(ctx, SYSCTL_CHILDREN(curve), OID_AUTO,
+		    name, CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, "Fan curve point");
+		SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(point), OID_AUTO, "temp",
+		    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, dev, LUT_TEMP(i),
+		    ctf_curve_temp, "IK3", "Remote temperature threshold");
+		SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(point), OID_AUTO, "pwm",
+		    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, dev, LUT_PWM(i),
+		    ctf_pwm, "I", "Fan duty cycle (0 to 255)");
+	}
+}
+
+static int
 ctf_temperature(SYSCTL_HANDLER_ARGS)
 {
 	device_t dev = arg1;
@@ -159,7 +523,7 @@ ctf_temperature(SYSCTL_HANDLER_ARGS)
 	if (error != 0)
 		return (error);
 	/* IK3 takes thousandths of a kelvin. */
-	temp = 273150 + (raw * 1000 + (raw < 0 ? -128 : 128)) / 256;
+	temp = CTF_ZERO_MK + (raw * 1000 + (raw < 0 ? -128 : 128)) / 256;
 	return (sysctl_handle_int(oidp, &temp, 0, req));
 }
 
@@ -213,6 +577,13 @@ ctf_attach(device_t dev)
 	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "remote",
 	    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, dev, 1,
 	    ctf_temperature, "IK3", "Remote diode temperature");
+	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "pwm",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, dev, PWM_VALUE,
+	    ctf_pwm, "I", "Fan duty cycle (0 to 255), writable in manual mode");
+	SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "pwm_freq",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, dev, PWM_FREQ,
+	    ctf_pwm, "I", "Fan PWM frequency in Hz, writable in manual mode");
+	ctf_add_curve(dev, ctx, tree);
 	if ((config & CONFIG_TACH) != 0) {
 		SYSCTL_ADD_PROC(ctx, tree, OID_AUTO, "fan_rpm",
 		    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, dev, TACH_LO,
