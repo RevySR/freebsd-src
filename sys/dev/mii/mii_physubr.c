@@ -687,7 +687,7 @@ mii_phy_flowstatus(struct mii_softc *sc)
 
 	if ((anar & ANAR_PAUSE_SYM) == 0) {
 		if ((anar & ANAR_PAUSE_ASYM) != 0 &&
-		    (anlpar & ANLPAR_PAUSE_TOWARDS) != 0)
+		    (anlpar & ANLPAR_PAUSE_MASK) == ANLPAR_PAUSE_TOWARDS)
 			return (IFM_FLOW | IFM_ETH_TXPAUSE);
 		else
 			return (0);
