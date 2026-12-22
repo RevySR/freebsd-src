@@ -107,14 +107,17 @@ k3usb_probe(device_t dev)
 	phandle_t node = ofw_bus_get_node(dev);
 	char mode[sizeof("host")];
 	int n;
+	bool k1;
 
+	k1 = ofw_bus_is_compatible(dev, "spacemit,k1-dwc3");
 	if (!ofw_bus_status_okay(dev) ||
-	    !ofw_bus_is_compatible(dev, "spacemit,k3-dwc3"))
+	    (!k1 && !ofw_bus_is_compatible(dev, "spacemit,k3-dwc3")))
 		return (ENXIO);
 	n = OF_getprop(node, "dr_mode", mode, sizeof(mode));
 	if (n == sizeof("host") && memcmp(mode, "host", n) == 0)
-		device_set_desc(dev, "SpacemiT K3 USB host controller");
-	else if (n == sizeof("otg") && memcmp(mode, "otg", n) == 0 &&
+		device_set_desc(dev, k1 ? "SpacemiT K1 USB host controller" :
+		    "SpacemiT K3 USB host controller");
+	else if (!k1 && n == sizeof("otg") && memcmp(mode, "otg", n) == 0 &&
 	    OF_hasprop(node, "usb-role-switch"))
 		device_set_desc(dev, "SpacemiT K3 USB-C role switch");
 	else
@@ -362,6 +365,12 @@ k3usb_start(device_t dev, bool host)
 	if (error != 0 || (error = k3usb_hub(dev)) != 0)
 		goto fail;
 	sc->xhci.sc_quirks |= XHCI_QUIRK_ERSTBA_HI_LO;
+	/*
+	 * K1 advertises AC64, but the storage bus reaches only the low
+	 * RAM bank.  The second bank starts at 4 GiB.
+	 */
+	if (ofw_bus_is_compatible(dev, "spacemit,k1-dwc3"))
+		sc->xhci.sc_quirks |= XHCI_QUIRK_DMA_32B;
 	error = generic_xhci_attach(dev);
 	if (error == 0) {
 		sc->host = true;
