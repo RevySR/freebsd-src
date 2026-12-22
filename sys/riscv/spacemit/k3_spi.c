@@ -133,7 +133,7 @@ k3spi_probe(device_t dev)
 	if (!ofw_bus_status_okay(dev) ||
 	    ofw_bus_search_compatible(dev, k3spi_compat)->ocd_data == 0)
 		return (ENXIO);
-	device_set_desc(dev, "SpacemiT K3 SPI controller");
+	device_set_desc(dev, "SpacemiT SPI controller");
 	return (BUS_PROBE_DEFAULT);
 }
 
