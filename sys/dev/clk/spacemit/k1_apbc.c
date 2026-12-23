@@ -70,10 +70,15 @@ static const struct k1_clk_def apbc_clks[] = {
 	BUS_CLK(aib, AIB),
 	TWSI_CLK(0), TWSI_CLK(1), TWSI_CLK(2), TWSI_CLK(4),
 	TWSI_CLK(5), TWSI_CLK(6), TWSI_CLK(7),
-	/* TWSI8 reads as zero. Program both gates in one write. */
-	{ K1_CLK_COMMON(twsi8, CLK_TWSI8, "pll1_31p5"), .reg = APBC_TWSI8,
+	/*
+	 * Firmware uses TWSI8 to reach the P1 PMIC even when the OS has
+	 * no I2C consumer.  Both gates share a write-only register.
+	 */
+	{ K1_CLK_COMMON(twsi8, CLK_TWSI8, "pll1_31p5"),
+	  .clkdef.flags = CLK_NODE_CANNOT_STOP, .reg = APBC_TWSI8,
 	  .gate_mask = (1U << APBC_BUS) | (1U << APBC_FUNC) },
-	{ K1_CLK_COMMON(twsi8_bus, CLK_TWSI8_BUS, "apb_clk") },
+	{ K1_CLK_COMMON(twsi8_bus, CLK_TWSI8_BUS, "apb_clk"),
+	  .clkdef.flags = CLK_NODE_CANNOT_STOP },
 	MUX_CLK(ssp3, SSP3, "pll1_6p4", "pll1_12p8", "pll1_25p6",
 	    "pll1_51p2", "pll1_3p2", "pll1_1p6", "pll1_0p8"),
 };

@@ -90,6 +90,7 @@ k1_clk_attach(device_t dev)
 {
 	struct k1_clkdev_softc *sc;
 	clknode_class_t class;
+	struct clknode *clk;
 	int error, i;
 
 	sc = device_get_softc(dev);
@@ -119,6 +120,18 @@ k1_clk_attach(device_t dev)
 		return (error);
 	}
 
+	/* Keep the parent path enabled as well as the critical gate. */
+	clkdom_xlock(sc->clkdom);
+	for (i = 0; i < sc->nclks; i++) {
+		if ((sc->clks[i].clkdef.flags & CLK_NODE_CANNOT_STOP) == 0)
+			continue;
+		clk = clknode_find_by_id(sc->clkdom, sc->clks[i].clkdef.id);
+		error = clk != NULL ? clknode_enable(clk) : ENOENT;
+		if (error != 0)
+			device_printf(dev, "cannot enable %s: %d\n",
+			    sc->clks[i].clkdef.name, error);
+	}
+	clkdom_unlock(sc->clkdom);
 	if (sc->resets != NULL)
 		hwreset_register_ofw_provider(dev);
 	if (bootverbose)
