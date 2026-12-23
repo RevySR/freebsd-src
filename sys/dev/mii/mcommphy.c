@@ -71,6 +71,7 @@
 #define	PHY_DELAY_DRIVE_REG		0x0d
 #define	 FE_TX_CLK_DELAY_SEL		0xf000
 #define	PHY_SLEEP_CONTROL1_REG		0x27
+#define	 SLEEP_SW			(1U << 15)
 #define	 PLLON_IN_SLP			0x4000
 
 /* Registers and values for YT8531 */
@@ -115,6 +116,7 @@ struct mcommphy_softc {
 	bool		tx_10_inv;
 	bool		tx_100_inv;
 	bool		tx_1000_inv;
+	bool		disable_auto_sleep;
 };
 
 static void mcommphy_yt8531_speed_adjustment(struct mii_softc *sc);
@@ -155,10 +157,44 @@ mcommphy_service(struct mii_softc *sc, struct mii_data *mii, int cmd)
 	return (0);
 }
 
+static void
+mcommphy_reset(struct mii_softc *sc)
+{
+	struct mcommphy_softc *mcomm_sc = (struct mcommphy_softc *)sc;
+	int error, oldaddr, reg;
+
+	mii_phy_reset(sc);
+	if (sc->mii_mpd_model != MCOMMPHY_YT8531_MODEL ||
+	    !mcomm_sc->disable_auto_sleep)
+		return;
+
+	/* Some MDIO controllers return all ones on a read timeout. */
+	oldaddr = PHY_READ(sc, EXT_REG_ADDR);
+	if (oldaddr < 0 || oldaddr == UINT16_MAX) {
+		device_printf(mcomm_sc->dev, "cannot read PHY selector\n");
+		return;
+	}
+
+	error = PHY_WRITE(sc, EXT_REG_ADDR, PHY_SLEEP_CONTROL1_REG);
+	if (error == 0) {
+		reg = PHY_READ(sc, EXT_REG_DATA);
+		if (reg < 0 || reg == UINT16_MAX)
+			error = EIO;
+		else if ((reg & SLEEP_SW) != 0)
+			error = PHY_WRITE(sc, EXT_REG_DATA, reg & ~SLEEP_SW);
+	}
+	/* Restore the selector even if the address write timed out. */
+	if (PHY_WRITE(sc, EXT_REG_ADDR, oldaddr) != 0)
+		device_printf(mcomm_sc->dev, "cannot restore PHY selector\n");
+	if (error != 0)
+		device_printf(mcomm_sc->dev,
+		    "cannot disable automatic sleep: %d\n", error);
+}
+
 static const struct mii_phy_funcs mcommphy_funcs = {
 	mcommphy_service,
 	ukphy_status,
-	mii_phy_reset
+	mcommphy_reset
 };
 
 static int
@@ -349,6 +385,8 @@ mcommphy_fdt_get_config(struct mcommphy_softc *sc)
 
 	cfg = mii_fdt_get_config(sc->dev);
 
+	sc->disable_auto_sleep = OF_hasprop(cfg->phynode,
+	    "motorcomm,auto-sleep-disabled");
 	if (OF_hasprop(cfg->phynode, "motorcomm,tx-clk-10-inverted"))
 		sc->tx_10_inv = true;
 	if (OF_hasprop(cfg->phynode, "motorcomm,tx-clk-100-inverted"))
