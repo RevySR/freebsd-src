@@ -549,12 +549,16 @@ nvme_qpair_construct(struct nvme_qpair *qpair,
 	qpair->timer_armed = false;
 	qpair->recovery_state = RECOVERY_WAITING;
 
-	/* Note: NVMe PRP format is restricted to 4-byte alignment. */
+	/*
+	 * PRP1 must be dword aligned.  Preserve its page offset when
+	 * bouncing so the controller consumes exactly the first segment
+	 * before advancing to the next PRP.
+	 */
 	err = bus_dma_tag_create(bus_get_dma_tag(ctrlr->dev),
-	    4, ctrlr->page_size, BUS_SPACE_MAXADDR,
+	    sizeof(uint32_t), ctrlr->page_size, BUS_SPACE_MAXADDR,
 	    BUS_SPACE_MAXADDR, NULL, NULL, ctrlr->max_xfer_size,
 	    howmany(ctrlr->max_xfer_size, ctrlr->page_size) + 1,
-	    ctrlr->page_size, 0,
+	    ctrlr->page_size, BUS_DMA_KEEP_PG_OFFSET,
 	    NULL, NULL, &qpair->dma_tag_payload);
 	if (err != 0) {
 		nvme_printf(ctrlr, "payload tag create failed %d\n", err);
@@ -1114,7 +1118,14 @@ nvme_payload_map(void *arg, bus_dma_segment_t *seg, int nseg, int error)
 	struct nvme_qpair	*qpair = tr->qpair;
 	uint32_t		cur_nseg;
 
+	/* Keeping the page offset can also preserve an unaligned address. */
+	if (error == 0 && !__is_aligned(seg[0].ds_addr, sizeof(uint32_t))) {
+		bus_dmamap_unload(qpair->dma_tag_payload, tr->payload_dma_map);
+		error = EINVAL;
+	}
 	if (error != 0) {
+		/* No DMA took place.  Do not copy a bounce page back. */
+		tr->req->payload_valid = false;
 		nvme_printf(qpair->ctrlr,
 		    "payload DMA mapping failed with error %d\n", error);
 		mtx_unlock(&qpair->lock);
@@ -1125,9 +1136,9 @@ nvme_payload_map(void *arg, bus_dma_segment_t *seg, int nseg, int error)
 	}
 
 	/*
-	 * Note that we specified ctrlr->page_size for alignment and max
-	 * segment size when creating the bus dma tags.  So here we can safely
-	 * just transfer each segment to its associated PRP entry.
+	 * The DMA tag preserves the first page offset and splits the
+	 * payload at controller page boundaries.  Each segment maps to
+	 * one PRP entry.
 	 */
 	tr->req->cmd.prp1 = htole64(seg[0].ds_addr);
 
