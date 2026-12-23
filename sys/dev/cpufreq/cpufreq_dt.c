@@ -173,7 +173,7 @@ cpufreq_dt_get(device_t dev, struct cf_setting *set)
 	sc = device_get_softc(dev);
 
 	DPRINTF(dev, "cpufreq_dt_get\n");
-	if (clk_get_freq(sc->clk, &freq) != 0)
+	if (sc->clk == NULL || clk_get_freq(sc->clk, &freq) != 0)
 		return (ENXIO);
 
 	opp = cpufreq_dt_find_opp(dev, freq);
@@ -206,7 +206,7 @@ cpufreq_dt_set(device_t dev, const struct cf_setting *set)
 		return (0);
 	}
 
-	if (clk_get_freq(sc->clk, &freq) != 0) {
+	if (sc->clk == NULL || clk_get_freq(sc->clk, &freq) != 0) {
 		device_printf(dev, "Can't get current clk freq\n");
 		return (ENXIO);
 	}
@@ -619,10 +619,8 @@ cpufreq_dt_oppv2_parse(struct cpufreq_dt_softc *sc, phandle_t node)
 
 		error = cpufreq_dt_oppv2_parse_uvolt(sc, opp_table,
 		    &sc->opp[i]);
-		if (error != 0) {
-			free(sc->opp, M_DEVBUF);
+		if (error != 0)
 			return (error);
-		}
 
 		if (bootverbose)
 			device_printf(sc->dev, "%ju.%03ju Mhz (%u uV)\n",
@@ -656,7 +654,7 @@ cpufreq_dt_attach(device_t dev)
 	if (sc->cpu >= mp_ncpus) {
 		device_printf(dev, "Not attaching as cpu is not present\n");
 		rv = ENXIO;
-		goto error;
+		goto out;
 	}
 
 	/*
@@ -683,7 +681,7 @@ cpufreq_dt_attach(device_t dev)
 		device_printf(dev,
 		    "didn't find a valid operating-points or v2 node\n");
 		rv = ENXIO;
-		goto error;
+		goto out;
 	}
 
 	/*
@@ -693,21 +691,21 @@ cpufreq_dt_attach(device_t dev)
 		device_printf(dev, "no regulator for %s\n",
 		    ofw_bus_get_name(device_get_parent(dev)));
 		rv = ENXIO;
-		goto error;
+		goto out;
 	}
 
 	if (clk_get_by_ofw_index(dev, node, 0, &sc->clk) != 0) {
 		device_printf(dev, "no clock for %s\n",
 		    ofw_bus_get_name(device_get_parent(dev)));
 		rv = ENXIO;
-		goto error;
+		goto out;
 	}
 
 	if (version == OPP_V1) {
 		rv = cpufreq_dt_oppv1_parse(sc, node);
 		if (rv != 0) {
 			device_printf(dev, "Failed to parse opp-v1 table\n");
-			goto error;
+			goto out;
 		}
 		OF_getencprop(node, "operating-points", &opp,
 		    sizeof(opp));
@@ -715,13 +713,13 @@ cpufreq_dt_attach(device_t dev)
 		rv = cpufreq_dt_oppv2_parse(sc, node);
 		if (rv != 0) {
 			device_printf(dev, "Failed to parse opp-v2 table\n");
-			goto error;
+			goto out;
 		}
 		OF_getencprop(node, "operating-points-v2", &opp,
 		    sizeof(opp));
 	} else {
 		device_printf(dev, "operating points version is incorrect\n");
-		goto error;
+		goto out;
 	}
 
 	/*
@@ -767,23 +765,27 @@ cpufreq_dt_attach(device_t dev)
 		if (bootverbose)
 			device_printf(dev,
 			    "Controlled by the driver of CPU %d\n", first);
-		if (CPUFREQ_DT_HAVE_REGULATOR(sc))
-			regulator_release(sc->reg);
-		free(sc->opp, M_DEVBUF);
-		sc->opp = NULL;
-		sc->nopp = 0;
-		return (0);
+		goto out;
 	}
 
 	if (clk_get_freq(sc->clk, &freq) == 0)
 		cpufreq_dt_notify(dev, freq);
 
-	cpufreq_register(dev);
-
-	return (0);
-error:
-	if (CPUFREQ_DT_HAVE_REGULATOR(sc))
+	rv = cpufreq_register(dev);
+	if (rv == 0)
+		return (0);
+out:
+	free(sc->opp, M_DEVBUF);
+	sc->opp = NULL;
+	sc->nopp = 0;
+	if (sc->clk != NULL) {
+		clk_release(sc->clk);
+		sc->clk = NULL;
+	}
+	if (CPUFREQ_DT_HAVE_REGULATOR(sc)) {
 		regulator_release(sc->reg);
+		sc->reg = NULL;
+	}
 	return (rv);
 }
 
