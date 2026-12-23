@@ -101,7 +101,11 @@ struct cpufreq_dt_softc {
 
 	int cpu;
 	cpuset_t cpus;
+	cpuset_t supply_cpus;
 };
+
+/* CPUs covered by a registered driver's initial voltage request. */
+static cpuset_t cpufreq_dt_voted;
 
 static void
 cpufreq_dt_notify(device_t dev, uint64_t freq)
@@ -206,6 +210,10 @@ cpufreq_dt_set(device_t dev, const struct cf_setting *set)
 		return (0);
 	}
 
+	/* Another cluster may still be running at its firmware rate. */
+	if (!CPU_SUBSET(&cpufreq_dt_voted, &sc->supply_cpus))
+		return (EAGAIN);
+
 	if (sc->clk == NULL || clk_get_freq(sc->clk, &freq) != 0) {
 		device_printf(dev, "Can't get current clk freq\n");
 		return (ENXIO);
@@ -245,7 +253,13 @@ cpufreq_dt_set(device_t dev, const struct cf_setting *set)
 	DPRINTF(sc->dev, "Target freq %ju, , uvolt: %d\n",
 	    opp->freq, opp->uvolt_target);
 
-	if (CPUFREQ_DT_HAVE_REGULATOR(sc) && (uvolt < opp->uvolt_target)) {
+	/*
+	 * Record this consumer's vote even if a different cluster already
+	 * raised a shared supply to the requested voltage.
+	 */
+	if (CPUFREQ_DT_HAVE_REGULATOR(sc) &&
+	    (uvolt < opp->uvolt_target || (!CPU_EMPTY(&sc->supply_cpus) &&
+	    uvolt == opp->uvolt_target && uvolt != 0))) {
 		DPRINTF(dev, "Changing regulator from %u to %u\n",
 		    uvolt, opp->uvolt_target);
 		error = regulator_set_voltage(sc->reg,
@@ -638,8 +652,10 @@ cpufreq_dt_attach(device_t dev)
 	struct cpufreq_dt_softc *sc;
 	phandle_t node;
 	phandle_t cnode, opp, copp;
+	pcell_t supply, other;
 	int cpu, first;
 	uint64_t freq;
+	bool voted;
 	int rv = 0;
 	char device_type[16];
 	enum opp_version version;
@@ -725,6 +741,9 @@ cpufreq_dt_attach(device_t dev)
 	/*
 	 * Find all CPUs that share the same opp table
 	 */
+	supply = 0;
+	if (version == OPP_V2)
+		OF_getencprop(node, "cpu-supply", &supply, sizeof(supply));
 	CPU_ZERO(&sc->cpus);
 	cnode = OF_parent(node);
 	for (cpu = 0, cnode = OF_child(cnode); cnode > 0; cnode = OF_peer(cnode)) {
@@ -750,6 +769,10 @@ cpufreq_dt_attach(device_t dev)
 			DPRINTF(dev, "CPU %d is using the same opp as this one (%d)\n",
 			    cpu, sc->cpu);
 			CPU_SET(cpu, &sc->cpus);
+		} else if (supply != 0 && cpu < mp_ncpus &&
+		    OF_getencprop(cnode, "cpu-supply",
+		    &other, sizeof(other)) == sizeof(other) && other == supply) {
+			CPU_SET(cpu, &sc->supply_cpus);
 		}
 		cpu++;
 	}
@@ -768,12 +791,39 @@ cpufreq_dt_attach(device_t dev)
 		goto out;
 	}
 
-	if (clk_get_freq(sc->clk, &freq) == 0)
+	voted = false;
+	if (!CPU_EMPTY(&sc->supply_cpus))
+		CPU_SET(sc->cpu, &sc->supply_cpus);
+	if (clk_get_freq(sc->clk, &freq) == 0) {
+		const struct cpufreq_dt_opp *current;
+		int uv;
+
+		/*
+		 * Before another consumer can lower a shared rail, account
+		 * for the voltage required by the initial operating point.
+		 * Do not lower the firmware voltage during enumeration.
+		 */
+		current = cpufreq_dt_find_opp(dev, freq);
+		if (!CPU_EMPTY(&sc->supply_cpus) &&
+		    CPUFREQ_DT_HAVE_REGULATOR(sc) &&
+		    current != NULL && current->uvolt_target != 0 &&
+		    regulator_get_voltage(sc->reg, &uv) == 0 &&
+		    uv >= current->uvolt_min && uv <= current->uvolt_max) {
+			rv = regulator_set_voltage(sc->reg, uv,
+			    current->uvolt_max);
+			if (rv != 0)
+				goto out;
+			voted = true;
+		}
 		cpufreq_dt_notify(dev, freq);
+	}
 
 	rv = cpufreq_register(dev);
-	if (rv == 0)
+	if (rv == 0) {
+		if (voted)
+			CPU_OR_ATOMIC(&cpufreq_dt_voted, &sc->cpus);
 		return (0);
+	}
 out:
 	free(sc->opp, M_DEVBUF);
 	sc->opp = NULL;
